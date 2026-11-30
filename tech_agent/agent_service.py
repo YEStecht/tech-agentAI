@@ -4,7 +4,7 @@ import copy
 import json
 import os
 
-from agents import Agent, FileSearchTool, Runner, SQLiteSession, set_default_openai_key
+from agents import Agent, FileSearchTool, ModelSettings, RunConfig, Runner, SQLiteSession, set_default_openai_key
 from pydantic import BaseModel, Field, ValidationError
 from guidance_service import guidance_context
 
@@ -12,6 +12,8 @@ from guidance_service import guidance_context
 QUESTION_TYPES = {
     "제작 방법", "문제 원인 및 해결", "재료 및 도구", "원리 및 개념", "안전 관련", "기타",
 }
+
+STUDENT_RUN_CONFIG = RunConfig(tracing_disabled=True, model_settings=ModelSettings(store=False))
 
 
 class MaterialReference(BaseModel):
@@ -182,7 +184,7 @@ def ask_agent(
             ],
         }]
         run_session = ImageSafeSession(session)
-    result = Runner.run_sync(agent, agent_input, session=run_session)
+    result = Runner.run_sync(agent, agent_input, session=run_session, run_config=STUDENT_RUN_CONFIG)
     output = result.final_output
     try:
         if isinstance(output, DiagnosisTurn):

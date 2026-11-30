@@ -18,6 +18,20 @@ from statistics_service import (
 from guidance_service import GuidanceConflictError, ReviewConflictError
 
 
+TYPE_COLORS = ("#2563EB", "#0D9488", "#F59E0B", "#6366F1", "#0F172A", "#64748B")
+
+
+def _show_chart(chart, height):
+    st.altair_chart(
+        chart.properties(height=height).configure(
+            font="Malgun Gothic, Noto Sans KR, sans-serif",
+        ).configure_axis(
+            labelColor="#334155", titleColor="#334155", gridColor="#E2E8F0",
+        ).configure_view(stroke=None),
+        width="stretch",
+    )
+
+
 def _period():
     today = datetime.now(KST).date()
     preset = st.selectbox("기간", ["오늘", "최근 7일", "최근 30일", "전체", "직접 기간 설정"], index=2, key="stats_period")
@@ -36,17 +50,21 @@ def _horizontal_chart(title, values, color):
         return
     data = [{"항목": label, "질문 수": count} for label, count in values.items()]
     base = alt.Chart(alt.Data(values=data))
+    axis = alt.Axis(
+        labelLimit=136, labelPadding=6,
+        labelExpr="length(datum.label) > 14 ? slice(datum.label, 0, 7) + '…' + slice(datum.label, -5) : datum.label",
+    )
+    maximum = max(values.values())
     bars = base.mark_bar(color=color).encode(
-        y=alt.Y("항목:N", title=None, sort=None, axis=alt.Axis(labelLimit=700, labelPadding=8)),
-        x=alt.X("질문 수:Q", title="질문 수", axis=alt.Axis(tickMinStep=1)), tooltip=["항목:N", "질문 수:Q"],
+        y=alt.Y("항목:N", title=None, sort=None, axis=axis),
+        x=alt.X("질문 수:Q", title="질문 수", scale=alt.Scale(domain=[0, maximum * 1.25]),
+                axis=alt.Axis(tickMinStep=1)),
+        tooltip=["항목:N", "질문 수:Q"],
     )
     labels = base.mark_text(dx=8, align="left", fontWeight="bold").encode(y=alt.Y("항목:N", sort=None), x="질문 수:Q", text="질문 수:Q")
-    st.altair_chart((bars + labels).properties(height=max(180, len(data) * 42)), width="stretch")
+    _show_chart(bars + labels, max(160, len(data) * 34))
     with st.expander("전체 이름과 질문 수 보기"):
         st.dataframe(data, hide_index=True, width="stretch")
-
-
-TYPE_COLORS = ("#2563eb", "#dc2626", "#d97706", "#7c3aed", "#059669", "#64748b")
 
 
 def _keyword_cloud(keywords, question_count, keyword_question_count):
@@ -59,9 +77,9 @@ def _keyword_cloud(keywords, question_count, keyword_question_count):
         st.info("표시할 핵심 키워드가 아직 없습니다. 새 질문·답변 기록부터 집계됩니다.")
         return
     maximum = max(keywords.values())
-    colors = ("#1d4ed8", "#047857", "#7c3aed", "#c2410c", "#0e7490")
+    colors = ("#2563EB", "#0F766E", "#4338CA", "#92400E", "#0F172A")
     words = [
-        f'<span title="{count}회" style="font-size:{16 + round(24 * count / maximum)}px;color:{colors[index % len(colors)]};font-weight:700;margin:4px 7px;line-height:1.35">{escape(keyword)}</span>'
+        f'<span title="{count}회" style="font-size:{16 + round(20 * count / maximum)}px;color:{colors[index % len(colors)]};font-weight:700;padding:4px 7px;line-height:1.35;max-width:100%;overflow-wrap:anywhere">{escape(keyword)}</span>'
         for index, (keyword, count) in enumerate(keywords.items())
     ]
     st.markdown('<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;font-family:Arial,\'Noto Sans KR\',\'Malgun Gothic\',sans-serif;padding:4px">' + "".join(words) + "</div>", unsafe_allow_html=True)
@@ -78,7 +96,7 @@ def _question_type_chart(values):
     total = sum(count for _, count, _ in ordered)
     data = [{"유형": kind, "질문 수": count, "비율": count / total} for kind, count, _ in ordered]
     chart_column, table_column = st.columns([1, 1.15])
-    chart = alt.Chart(alt.Data(values=data)).mark_arc(innerRadius=62, outerRadius=105).encode(
+    chart = alt.Chart(alt.Data(values=data)).mark_arc(innerRadius=47, outerRadius=83).encode(
         theta=alt.Theta("질문 수:Q"),
         color=alt.Color(
             "유형:N", legend=None,
@@ -89,17 +107,36 @@ def _question_type_chart(values):
     center = alt.Chart(alt.Data(values=[{"전체": f"{total}건"}])).mark_text(
         fontSize=22, fontWeight="bold", color="#334155"
     ).encode(text="전체:N")
-    chart_column.altair_chart((chart + center).properties(height=280), width="stretch")
+    with chart_column:
+        _show_chart(chart + center, 190)
     rows = "".join(
         f'<tr><td><span style="color:{color};font-size:1.2rem">●</span> {escape(kind)}</td>'
         f'<td style="text-align:right">{count}건</td><td style="text-align:right">{count / total:.1%}</td></tr>'
         for kind, count, color in ordered
     )
     table_column.markdown(
-        '<table style="width:100%;margin-top:1.5rem"><thead><tr><th>유형</th><th style="text-align:right">건수</th>'
+        '<table style="width:100%;overflow-wrap:anywhere"><thead><tr><th>유형</th><th style="text-align:right">건수</th>'
         f'<th style="text-align:right">비율</th></tr></thead><tbody>{rows}</tbody></table>',
         unsafe_allow_html=True,
     )
+
+
+def _daily_questions(dates):
+    st.markdown("#### 날짜별 질문 수 추이")
+    daily = [
+        {"날짜": day, "UTC": f"{day}T00:00:00Z", "질문 수": count}
+        for day, count in dates.items() if day != "미분류"
+    ]
+    if not daily:
+        st.info("일별 질문 데이터가 없습니다.")
+        return
+    base = alt.Chart(alt.Data(values=daily)).encode(
+        x=alt.X("UTC:T", title=None, scale=alt.Scale(type="utc"),
+                axis=alt.Axis(format="%m/%d", tickCount=5, labelOverlap="greedy")),
+        y=alt.Y("질문 수:Q", axis=alt.Axis(tickMinStep=1)),
+        tooltip=["날짜:N", "질문 수:Q"],
+    )
+    _show_chart(base.mark_line(point=True, color="#2563EB"), 235)
 
 
 def _question_answers(records, practice_id):
@@ -263,7 +300,7 @@ def _improvement_case_management(practice_id):
 
 
 def render_statistics_dashboard():
-    st.subheader("📊 학습 통계")
+    st.header("학습 통계")
     st.caption("익명 세션은 실제 학생 수가 아니며, 개인 평가가 아닌 수업 개선 참고 자료입니다.")
     try:
         practices = list_practices()
@@ -273,11 +310,13 @@ def render_statistics_dashboard():
     if not practices:
         st.info("등록된 실습이 없습니다.")
         return
-    with st.container(border=True):
+    with st.container(border=True, key="stat_filters"):
         st.markdown("#### 🔎 조회 조건")
         labels = {item["id"]: f"#{item['id']} · {item['title']}" for item in practices}
-        practice_id = st.selectbox("실습 선택", list(labels), format_func=labels.get, key="stats_practice")
-        start_date, end_date = _period()
+        practice_col, dates_col = st.columns(2)
+        practice_id = practice_col.selectbox("실습 선택", list(labels), format_func=labels.get, key="stats_practice")
+        with dates_col:
+            start_date, end_date = _period()
     if start_date > end_date:
         st.warning("조회 시작일은 종료일보다 늦을 수 없습니다.")
         return
@@ -306,28 +345,14 @@ def render_statistics_dashboard():
             columns[3].metric("사진 활용 질문", f"{summary['image_count']}건", delta=f"비율 {image_rate:.1f}%", delta_color="off", icon="📷", border=True)
             if questions > len(records):
                 st.info("질문·답변 기록 기능 시작 이전 통계에는 상세 질문과 AI 답변이 없습니다.")
-            _question_type_chart(summary["types"])
-            _keyword_cloud(summary["keywords"], questions, summary["keyword_question_count"])
-            _horizontal_chart("제작 단계별 질문 수", summary["stages"], "#2563eb")
-            _horizontal_chart("세부 활동별 질문 수", summary["steps"], "#059669")
-
-            st.markdown("#### 날짜별 질문 수 추이")
-            if summary["dates"]:
-                daily = [
-                    {"날짜": key, "표시 날짜": f"{int(key[5:7])}/{int(key[8:10])}", "질문 수": value}
-                    for key, value in summary["dates"].items() if key != "미분류"
-                ]
-                chart = alt.Chart(alt.Data(values=daily)).mark_line(point=alt.OverlayMarkDef(size=80), color="#0891b2").encode(
-                    x=alt.X("표시 날짜:N", title=None, sort=[item["표시 날짜"] for item in daily], axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("질문 수:Q", axis=alt.Axis(tickMinStep=1)),
-                    tooltip=[alt.Tooltip("날짜:N"), "질문 수:Q"],
-                )
-                labels = alt.Chart(alt.Data(values=daily)).mark_text(dy=-12, fontWeight="bold").encode(
-                    x=alt.X("표시 날짜:N", sort=[item["표시 날짜"] for item in daily]), y="질문 수:Q", text="질문 수:Q"
-                )
-                st.altair_chart((chart + labels).properties(height=260), width="stretch")
-            else:
-                st.info("일별 질문 데이터가 없습니다.")
+            with st.container(key="stat_trend"):
+                _daily_questions(summary["dates"])
+            with st.container(key="stat_stages"):
+                _horizontal_chart("제작 단계별 질문 수", summary["stages"], "#2563EB")
+                _horizontal_chart("세부 활동별 질문 수", summary["steps"], "#0D9488")
+            with st.container(key="stat_patterns"):
+                _question_type_chart(summary["types"])
+                _keyword_cloud(summary["keywords"], questions, summary["keyword_question_count"])
             st.markdown("#### 📝 수업 지도 참고")
             notes = improvement_notes(summary)
             st.info("\n\n".join(f"• {note}" for note in notes) if notes else "요약할 질문 데이터가 없습니다.")

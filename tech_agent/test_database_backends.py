@@ -26,6 +26,17 @@ class Snapshot:
         return dict(self._value) if self._value is not None else None
 
 
+class FirestorePracticeRevisionTest(unittest.TestCase):
+    def test_two_updates_within_a_second_have_distinct_revisions(self):
+        first = datetime(2026, 12, 1, 1, 0, 0, 100_000, tzinfo=timezone.utc)
+        second = first.replace(microsecond=900_000)
+        versions = [
+            firestore_db._record(Snapshot("1", {"updated_at": stamp}))["config_version"]
+            for stamp in (first, second)
+        ]
+        self.assertNotEqual(*versions)
+
+
 class Reference:
     def __init__(self, client, collection, identifier):
         self.client = client

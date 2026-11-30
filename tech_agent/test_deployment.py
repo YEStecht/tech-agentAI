@@ -1,6 +1,8 @@
 """Deployment secrets, access-code, and paid-call guard tests."""
 
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
+from threading import Barrier
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -84,6 +86,26 @@ class SQLiteUsageTest(unittest.TestCase):
         with self.assertRaisesRegex(AIUsageLimitError, "전체"):
             reserve("three", "r5", "2026-11-29T10:02:00+09:00", "2026-11-29", limits, *args)
         self.assertTrue(reserve("one", "r5", "2026-11-30T00:00:00+09:00", "2026-11-30", limits, *args))
+
+    def test_simultaneous_duplicate_and_global_quota_reservations(self):
+        ids = ["same-id", "same-id", "other-a", "other-b"]
+        ready = Barrier(len(ids), timeout=10)
+
+        def reserve(request_id):
+            ready.wait()
+            try:
+                return sqlite_database.reserve_ai_request(
+                    request_id, request_id, "2026-11-29T10:00:00+09:00", "2026-11-29",
+                    Limits(5, 30, 2), self.class_session["id"], self.practice_id,
+                )
+            except AIUsageLimitError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+            accepted = list(pool.map(reserve, ids))
+        self.assertEqual(2, sum(accepted))
+        self.assertLessEqual(sum(accepted[:2]), 1)
+        self.assertEqual(2, sqlite_database.get_ai_service_status("2026-11-29")["today_count"])
 
     def test_class_end_private_practice_and_admin_stop_block_ai(self):
         limits = Limits(5, 30, 300)

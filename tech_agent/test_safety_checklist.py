@@ -112,6 +112,10 @@ class SafetyBackendTest(unittest.TestCase):
 class SafetyGeneratorTest(unittest.TestCase):
     def test_file_search_and_origin_contract(self):
         captured = {}
+        rules = [
+            {**CHOICE_ITEMS[0], "question": "작업 전에 보안경을 착용합니다."},
+            {**CHOICE_ITEMS[0], "question": "도구가 고장 나면 작업을 중단합니다."},
+        ]
 
         class Responses:
             def create(self, **kwargs):
@@ -119,7 +123,7 @@ class SafetyGeneratorTest(unittest.TestCase):
                 return SimpleNamespace(
                     status="completed",
                     output=[SimpleNamespace(type="file_search_call", results=[{"id": "result"}])],
-                    output_text=json.dumps({"items": CHOICE_ITEMS}, ensure_ascii=False),
+                    output_text=json.dumps({"items": rules}, ensure_ascii=False),
                 )
 
         fake_client = SimpleNamespace(responses=Responses())
@@ -131,11 +135,30 @@ class SafetyGeneratorTest(unittest.TestCase):
             patch.object(safety_generator, "OpenAI", return_value=fake_client),
         ):
             result = safety_generator.generate_safety_checklist(1)
+            self.assertEqual(rules, result["items"])
+            self.assertEqual(["예", "아니오"], result["items"][0]["options"])
+            self.assertTrue(all(item["answer"] == 0 for item in result["items"]))
+            rules[:] = [
+                {**CHOICE_ITEMS[0], "question": "  배선을 변경하기 전에   전원을 끕니다 ．\n "},
+                {**CHOICE_ITEMS[0], "question": "이상 징후가 있으면 선생님께 알립니다"},
+                {**CHOICE_ITEMS[0], "question": "물기가 남아 있는 손으로 전선을 만지지 않습니다!"},
+            ]
+            normalized = safety_generator.generate_safety_checklist(1)["items"]
+            self.assertEqual([
+                "배선을 변경하기 전에 전원을 끕니다.",
+                "이상 징후가 있으면 선생님께 알립니다.",
+                "물기가 남아 있는 손으로 전선을 만지지 않습니다.",
+            ], [item["question"] for item in normalized])
+            # A model response in the legacy format must not become a new draft.
+            rules[:] = [CHOICE_ITEMS[1]]
+            with self.assertRaisesRegex(ValueError, "O/X"):
+                safety_generator.generate_safety_checklist(1)
         self.assertEqual(2, len(result["items"]))
         self.assertEqual("file_search", captured["tools"][0]["type"])
         self.assertEqual(["vs_test"], captured["tools"][0]["vector_store_ids"])
         self.assertNotIn("teacher_added", {item["origin"] for item in result["items"]})
         prompt = captured["input"]
+        self.assertIn("'-ㅂ니다/-습니다'로 끝나는 평서문", prompt)
         self.assertIn("제작 정확도", prompt)
         self.assertIn("품질 점검과 안전 점검을", prompt)
         self.assertIn("위험 상황 대처", prompt)
@@ -151,23 +174,38 @@ class SafetyGeneratorTest(unittest.TestCase):
         self.assertIn("개수를 채우기 위해 불필요한 문항", prompt)
         self.assertIn("과거형 점검이 아니라", prompt)
         self.assertIn('"했나요?", "사용했나요?", "확인했나요?"', prompt)
-        self.assertIn("현재 상태나 앞으로의 행동", prompt)
+        self.assertIn("올바른 안전 행동만 제시", prompt)
         self.assertIn("자료에서 확인되는 작업 형태와 환경", prompt)
         self.assertIn("위험을 찾기 어렵다면", prompt)
         self.assertIn("실제로 발생할 가능성이 있는 주요 위험", prompt)
         self.assertIn("복장, 세부 안전 규정을", prompt)
         self.assertIn("실제로 필요한 안전 수칙과 보호구", prompt)
-        self.assertIn("모든 문항이 예ㆍ아니오형이어도", prompt)
-        self.assertIn("상황을 판단하거나", prompt)
+        self.assertIn('options ["예", "아니오"], answer 0', prompt)
         self.assertIn("중학생 눈높이의 짧고 자연스러운 문장", prompt)
         self.assertIn("긴 문장을 읽지 않고", prompt)
-        self.assertIn("중복되는 오답은 줄인다", prompt)
         self.assertIn("과거형을 현재형으로 바꾸는 데 그치지", prompt)
         self.assertIn("실습 종료 뒤의 상태", prompt)
         self.assertIn("추상적인 표현만 쓰지 말고", prompt)
         self.assertIn("실제 사고 예방과 직접 관련될 때만", prompt)
-        self.assertIn("객관식 상황 판단형", prompt)
-        self.assertEqual("multiple_choice", result["items"][1]["question_type"])
+
+    def test_invalid_ai_payload_does_not_become_a_pledge(self):
+        valid = {**CHOICE_ITEMS[0], "question": "배선을 변경하기 전에 전원을 끕니다."}
+        cases = (
+            (["wrong root"], "응답 구조"),
+            ({"items": "wrong items"}, "응답 구조"),
+            ({"items": [None]}, "문장·출처·해설"),
+            ({"items": [{**valid, "options": ["아니오", "예"]}]}, "O/X"),
+            ({"items": [{**valid, "answer": 1}]}, "O 정답"),
+            ({"items": [{**valid, "answer": False}]}, "O 정답"),
+            ({"items": [{**valid, "source": " "}]}, "자료 근거"),
+            ({"items": [{**valid, "question": "전원을 끄나요?"}]}, "평서문"),
+            ({"items": [{**valid, "question": "무엇을 해야 할까요? 전원을 끕니다."}]}, "평서문"),
+            ({"items": [{**valid, "question": "젖은 손으로 전선을 만집니다."}]}, "위험하거나"),
+            ({"items": [{**valid, "question": "완성도를 높입니다."}]}, "예방 행동"),
+        )
+        for payload, message in cases:
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, message):
+                safety_generator._validate_generated_checklist(payload)
 
 
 APP_TEST_SOURCE = r'''
@@ -192,6 +230,10 @@ def save_saved(_practice_id, items, expected_version=None):
 
 def generate(_practice_id):
     st.session_state.test_generation += 1
+    if st.session_state.get("test_provider_failure"):
+        raise RuntimeError("mock provider credential canary")
+    if st.session_state.get("test_fail_generation"):
+        raise ValueError("1번 안전 수칙을 실천할 행동을 나타내는 평서문으로 작성해야 합니다.")
     name = "초안 A" if st.session_state.test_generation == 1 else "초안 B"
     return {"items": [{
         "question": name, "question_type": "yes_no", "options": ["예", "아니오"],
@@ -221,16 +263,16 @@ class SafetyAppTest(unittest.TestCase):
 
     def test_generate_save_regenerate_restore_and_cancel(self):
         app = AppTest.from_string(APP_TEST_SOURCE).run()
-        self._button(app, "AI 안전 문항 생성").click().run()
+        self._button(app, "AI 안전 수칙 생성").click().run()
         self._question(app).set_value("저장한 초안 A").run()
         self._button(app, "선택형 안전 문항 저장").click().run()
         self.assertEqual("저장한 초안 A", app.session_state.test_saved["items"][0]["question"])
 
-        self._button(app, "AI 안전 문항 다시 생성").click().run()
+        self._button(app, "AI 안전 수칙 다시 생성").click().run()
         self._button(app, "취소").click().run()
         self.assertEqual("저장한 초안 A", self._question(app).value)
 
-        self._button(app, "AI 안전 문항 다시 생성").click().run()
+        self._button(app, "AI 안전 수칙 다시 생성").click().run()
         next(button for button in app.button if button.key == "confirm_safety_regenerate_999").click().run()
         self.assertEqual("초안 B", self._question(app).value)
         self.assertEqual("저장한 초안 A", app.session_state.test_saved["items"][0]["question"])
@@ -248,6 +290,28 @@ class SafetyAppTest(unittest.TestCase):
         restarted.session_state.test_saved = deepcopy(app.session_state.test_saved)
         restarted.run()
         self.assertEqual("저장한 초안 A", self._question(restarted).value)
+
+    def test_failed_regeneration_preserves_unsaved_edits_and_saved_checklist(self):
+        app = AppTest.from_string(APP_TEST_SOURCE).run()
+        self._button(app, "AI 안전 수칙 생성").click().run()
+        self._question(app).set_value("작업 전에 보안경을 착용합니다.").run()
+        self._button(app, "안전 수칙 저장").click().run()
+        saved = deepcopy(app.session_state.test_saved)
+        self._question(app).set_value("실습 중에는 보안경을 착용합니다.").run()
+        app.session_state.test_fail_generation = True
+        self._button(app, "AI 안전 수칙 다시 생성").click().run()
+        self._button(app, "AI 재생성 확인").click().run()
+        self.assertIn("기존 편집 내용은 유지됩니다", app.error[0].value)
+        self.assertTrue(any("평서문으로 작성해야 합니다" in caption.value for caption in app.caption))
+        self.assertEqual("실습 중에는 보안경을 착용합니다.", self._question(app).value)
+        self.assertEqual(saved, app.session_state.test_saved)
+        app.session_state.test_provider_failure = True
+        self._button(app, "AI 안전 수칙 다시 생성").click().run()
+        self._button(app, "AI 재생성 확인").click().run()
+        self.assertTrue(app.error)
+        self.assertFalse(any("mock provider credential canary" in element.value
+                             for element in [*app.caption, *app.error]))
+        self.assertEqual(saved, app.session_state.test_saved)
 
 
 if __name__ == "__main__":

@@ -27,23 +27,19 @@ def _clear_stage_widget_keys(state, practice_id):
             del state[key]
 
 
-def render_stage_editor():
+def render_stage_editor(practice_id=None, *, on_saved=None):
     st.subheader("🤖 AI 제작 단계 검토 및 저장")
     notice = st.session_state.pop("stage_editor_notice", None)
     if notice:
         st.success(notice)
-    practices = list_practices()
-    if not practices:
-        st.info("먼저 '실습 관리'에서 실습을 등록해 주세요.")
-        return
-
-    options = {item["id"]: f"#{item['id']} · {item['title']}" for item in practices}
-    practice_id = st.selectbox(
-        "제작 단계를 생성할 실습",
-        options=list(options),
-        format_func=lambda value: options[value],
-        key="stage_practice_select",
-    )
+    if practice_id is None:
+        options = {item["id"]: f"#{item['id']} · {item['title']}" for item in list_practices()}
+        if not options:
+            st.info("먼저 '실습 관리'에서 실습을 등록해 주세요.")
+            return
+        practice_id = st.selectbox(
+            "제작 단계를 생성할 실습", list(options), format_func=options.get, key="stage_practice_select",
+        )
     practice = get_practice(practice_id)
     files = list_practice_files(practice_id)
     drafts = st.session_state.setdefault("stage_drafts", {})
@@ -105,7 +101,8 @@ def render_stage_editor():
             st.rerun()
         except Exception as exc:
             st.error("AI 초안 생성에 실패했습니다. 기존 편집 내용은 유지됩니다.")
-            st.caption(f"오류 내용: {exc}")
+            if type(exc) is ValueError:
+                st.caption(f"오류 내용: {exc}")
 
     def load_latest_plan():
         try:
@@ -189,6 +186,8 @@ def render_stage_editor():
                     saved_versions[practice_id] = new_version
                     dirty[practice_id] = False
                     versions[practice_id] = version + 1
+                    if on_saved is not None:
+                        on_saved()
                     st.session_state["stage_editor_notice"] = "제작 단계를 저장했습니다."
                     st.rerun()
                 except StagePlanConflictError:
@@ -228,6 +227,7 @@ def render_stage_editor():
                 "상위 제작 단계명 *",
                 value=stage["title"],
                 key=f"stage_title_{practice_id}_{version}_{stage_index}",
+                on_change=sync_inputs,
             )
             up, down, add_col, remove_col = st.columns(4)
             if up.button("↑ 단계", key=f"stage_up_{practice_id}_{version}_{stage_index}", disabled=stage_index == 0):
@@ -259,12 +259,12 @@ def _render_step(stages, practice_id, version, stage_index, step_index, sync, re
     prefix = f"{practice_id}_{version}_{stage_index}_{step_index}"
     with st.container(border=True):
         st.markdown(f"**세부 작업 {stage_index + 1}-{step_index + 1}**")
-        step["title"] = st.text_input("작업명 *", value=step["title"], key=f"step_title_{prefix}")
+        step["title"] = st.text_input("작업명 *", value=step["title"], key=f"step_title_{prefix}", on_change=sync)
         step["activity"] = st.text_area(
-            "학생 활동 *", value=step["activity"], height=100, key=f"activity_{prefix}"
+            "학생 활동 *", value=step["activity"], height=100, key=f"activity_{prefix}", on_change=sync,
         )
         step["source"] = st.text_input(
-            "자료 근거 (선택)", value=step["source"], key=f"source_{prefix}"
+            "자료 근거 (선택)", value=step["source"], key=f"source_{prefix}", on_change=sync,
         )
         up, down, remove = st.columns(3)
         if up.button("↑ 작업", key=f"step_up_{prefix}", disabled=step_index == 0):

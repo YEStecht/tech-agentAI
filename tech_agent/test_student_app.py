@@ -54,6 +54,7 @@ def list_published():
     return [PRACTICES[key] for key in sorted(PRACTICES) if st.session_state.test_public[key]]
 
 def get_student_data(practice_id):
+    st.session_state.test_config_reads = st.session_state.get("test_config_reads", 0) + 1
     if not st.session_state.test_public.get(practice_id, False):
         return None
     return {
@@ -318,6 +319,9 @@ class AgentServiceTest(unittest.TestCase):
         self.assertIn("강제 조건 아님", agent_input[0]["content"][2]["text"])
         self.assertTrue(agent_input[0]["content"][1]["image_url"].startswith("data:image/jpeg;base64,"))
         safe_session = runner.call_args.kwargs["session"]
+        config = runner.call_args.kwargs["run_config"]
+        self.assertTrue(config.tracing_disabled)
+        self.assertIs(config.model_settings.store, False)
         asyncio.run(safe_session.add_items(agent_input))
         persisted = str(stored)
         self.assertNotIn("data:image", persisted)
@@ -487,9 +491,28 @@ class StudentAppTest(unittest.TestCase):
         self.assertTrue(app.session_state.practice_started)
         return app
 
+    def test_student_confirms_each_pledge_before_chat(self):
+        source = APP_SOURCE.replace(
+            "보안경을 착용해야 하나요?", "위험하면 멈추고 선생님께 알립니다 ．",
+        )
+        app = AppTest.from_string(source).run(timeout=10)
+        self.assertTrue(any("안전한 실습을 약속해요" in item.value for item in app.header))
+        self.assertEqual("확인 완료 0 / 2", app.get("progress")[0].proto.text)
+        self._button_label(app, "X · 잘못된 행동").click().run()
+        self.assertTrue(any("수칙을 다시 확인" in item.value for item in app.error))
+        self.assertEqual(0, app.session_state.safety_question_index)
+        self.assertFalse(app.chat_input)
+        self._button_label(app, "O · 올바른 행동").click().run()
+        self._button_label(app, "다음 문항").click().run()
+        self.assertEqual("확인 완료 1 / 2", app.get("progress")[0].proto.text)
+        self.assertFalse(app.chat_input)
+        self._button_label(app, "교사에게 알린다").click().run()
+        self._button_label(app, "제작 실습으로 이동").click().run()
+        self.assertTrue(app.chat_input)
+
     def test_class_session_auto_enters_linked_practice_and_blocks_private_access(self):
         app = AppTest.from_string(APP_SOURCE).run(timeout=10)
-        visible = " ".join(item.value for item in [*app.markdown, *app.subheader])
+        visible = " ".join(item.value for item in [*app.markdown, *app.header, *app.subheader])
         self.assertIn("공개 실습 A", visible)
         self.assertNotIn("공개 실습 B", visible)
         self.assertNotIn("비공개 실습", visible)
@@ -499,7 +522,7 @@ class StudentAppTest(unittest.TestCase):
         self.assertTrue(first_safety_session.startswith("safety-1-"))
         self.assertNotEqual(first_session, first_safety_session)
         self.assertEqual(0, len(app.chat_input))
-        self.assertTrue(any("보안경을 착용" in item.value for item in app.subheader))
+        self.assertTrue(any("보안경을 착용" in item.value for item in app.markdown))
         self.assertFalse(any("자료 근거" in item.value for item in app.caption))
 
         self._complete_safety(app)
@@ -507,7 +530,7 @@ class StudentAppTest(unittest.TestCase):
         self.assertTrue(app.chat_input[0].proto.accept_file)
         self.assertTrue(any("전체 제작 단계 참고" in item.label for item in app.expander))
         self.assertFalse(any(item.label.startswith("1단계.") for item in app.expander))
-        self.assertTrue(any("보안경을 착용" in item.value for item in app.markdown))
+        self.assertTrue(any("보안경을 착용" in item.value for item in app.text))
 
         self.assertEqual(0, len(app.selectbox))
         app.chat_input[0].set_value("왜 조립한 부분이 흔들리나요?").run()
@@ -571,6 +594,55 @@ class StudentAppTest(unittest.TestCase):
         app.run(timeout=10)
         self.assertTrue(any(item.label == "수업 참여 코드" for item in app.text_input))
 
+    def test_shortened_safety_checklist_restarts_progress_and_keeps_cache(self):
+        source = APP_SOURCE.replace(
+            'session_id in {"class-1", "class-2"} and practice_id == 1 and st.session_state.test_public[1]',
+            '{"config_version": st.session_state.get("test_revision", 1)}',
+        ).replace(
+            '"safety_items": ([',
+            '''"safety_items": ([{
+                "question": "작업 전에 새 안전 수칙을 확인합니다.", "question_type": "yes_no",
+                "options": ["예", "아니오"], "answer": 0, "explanation": "새 설명입니다.",
+                "origin": "ai_suggested", "source": "",
+            }] if st.session_state.get("test_revision") == 2 else [''',
+        )
+        app = AppTest.from_string(source).run(timeout=10)
+        self._button_label(app, "예").click().run()
+        self._button_label(app, "다음 문항").click().run()
+        self.assertEqual(1, app.session_state.safety_question_index)
+        self.assertEqual(1, app.session_state.test_config_reads)
+        app.session_state.test_revision = 2
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(0, app.session_state.safety_question_index)
+        self.assertFalse(app.chat_input)
+        self.assertTrue(any("새 안전 수칙" in text.value for text in app.markdown))
+        self.assertEqual(2, app.session_state.test_config_reads)
+        app.run()
+        self.assertEqual(2, app.session_state.test_config_reads)
+
+    def test_invalid_code_and_attempt_limit_show_warnings(self):
+        source = APP_SOURCE.replace(
+            'database.join_class_session = lambda code: st.session_state.class_session if code == "ABC123" else None',
+            '''def join_class(code):
+    st.session_state.test_join_calls = st.session_state.get("test_join_calls", 0) + 1
+    return {"id": "class-1", "practice_id": 1} if code == "ABC123" else None
+database.join_class_session = join_class''',
+        )
+        app = AppTest.from_string(source)
+        app.session_state.class_session = None
+        app.run(timeout=10)
+        for _ in range(5):
+            app.text_input[0].set_value("ZZ9999")
+            self._button_label(app, "수업 참여하기").click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("유효한 수업 코드" in warning.value for warning in app.warning))
+        app.text_input[0].set_value("ABC123")
+        self._button_label(app, "수업 참여하기").click().run()
+        self.assertTrue(any("참여 시도가 너무 많습니다" in warning.value for warning in app.warning))
+        self.assertEqual(5, app.session_state.test_join_calls)
+        self.assertFalse(app.chat_input)
+
     def test_photo_only_combined_cancel_invalid_and_agent_failure(self):
         app = AppTest.from_string(APP_SOURCE).run()
         self._complete_safety(app)
@@ -627,7 +699,7 @@ class StudentAppTest(unittest.TestCase):
         self.assertFalse(any(item.label == "모둠" for item in app.text_input))
         app.session_state.test_help_active = True
         app.run(timeout=10)
-        self.assertTrue(any("선생님 도움이 필요해" in item.value for item in app.markdown))
+        self.assertTrue(any("선생님께 도움 요청" in item.value for item in app.markdown))
         group = next(item for item in app.text_input if item.label == "모둠")
         seat = next(item for item in app.text_input if item.label == "좌석 번호")
         self.assertEqual("", group.value)

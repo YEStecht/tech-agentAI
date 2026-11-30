@@ -8,7 +8,7 @@ from secure_database import (
 )
 from safety_editor import (
     SafetyChecklistConflictError, add_item, cleaned_items, delete_item,
-    move_item, validate_items,
+    is_pledge, move_item, validate_items,
 )
 from safety_generator import generate_safety_checklist
 
@@ -47,24 +47,20 @@ def _clear_safety_widget_keys(state, practice_id):
             del state[key]
 
 
-def render_safety_editor():
-    st.subheader("🦺 AI 선택형 안전 문항 검토 및 저장")
+def render_safety_editor(practice_id=None, *, on_saved=None):
+    st.subheader("🦺 AI 안전 수칙 검토 및 저장")
     notice = st.session_state.pop("safety_editor_notice", None)
     if notice:
         st.success(notice)
     st.info("AI 추가 제안은 교사가 실습 자료와 실제 환경을 기준으로 검토해 주세요.")
-    practices = list_practices()
-    if not practices:
-        st.info("먼저 '실습 관리'에서 실습을 등록해 주세요.")
-        return
-
-    options = {item["id"]: f"#{item['id']} · {item['title']}" for item in practices}
-    practice_id = st.selectbox(
-        "안전 문항을 관리할 실습",
-        options=list(options),
-        format_func=lambda value: options[value],
-        key="safety_practice_select",
-    )
+    if practice_id is None:
+        options = {item["id"]: f"#{item['id']} · {item['title']}" for item in list_practices()}
+        if not options:
+            st.info("먼저 '실습 관리'에서 실습을 등록해 주세요.")
+            return
+        practice_id = st.selectbox(
+            "안전 문항을 관리할 실습", list(options), format_func=options.get, key="safety_practice_select",
+        )
     practice = get_practice(practice_id)
     files = list_practice_files(practice_id)
     drafts = st.session_state.setdefault("safety_drafts", {})
@@ -122,19 +118,21 @@ def render_safety_editor():
 
     def generate_new():
         try:
-            with st.spinner("실습 자료를 검색하고 AI 안전 문항을 작성하는 중..."):
+            with st.spinner("실습 자료를 검색하고 AI 안전 수칙을 작성하는 중..."):
                 generated = generate_safety_checklist(practice_id)
+            items = _editable_items(generated["items"])
             _clear_safety_widget_keys(st.session_state, practice_id)
-            drafts[practice_id] = {"items": _editable_items(generated["items"]), "legacy": False}
+            drafts[practice_id] = {"items": items, "legacy": False}
             versions[practice_id] = versions.get(practice_id, 0) + 1
             dirty[practice_id] = True
             pending_delete.pop(practice_id, None)
             pending_replace.pop(practice_id, None)
-            st.session_state["safety_editor_notice"] = "AI 안전 문항을 생성했습니다."
+            st.session_state["safety_editor_notice"] = "AI 안전 수칙 초안을 생성했습니다. 검토 후 저장해 주세요."
             st.rerun()
         except Exception as exc:
             st.error("AI 생성에 실패했습니다. 기존 편집 내용은 유지됩니다.")
-            st.caption(f"오류 내용: {exc}")
+            if type(exc) is ValueError:
+                st.caption(f"오류 내용: {exc}")
 
     def load_latest():
         try:
@@ -163,8 +161,8 @@ def render_safety_editor():
         st.warning("이 실습에는 RAG 자료가 없습니다.")
     else:
         generate_label = (
-            "✨ AI 안전 문항 다시 생성" if practice_id in drafts
-            else "✨ AI 안전 문항 생성"
+            "✨ AI 안전 수칙 다시 생성" if practice_id in drafts
+            else "✨ AI 안전 수칙 생성"
         )
         if st.button(generate_label, use_container_width=True):
             if practice_id in drafts:
@@ -192,15 +190,16 @@ def render_safety_editor():
     version = versions.get(practice_id, 0)
     st.divider()
     metric, status = st.columns([1, 3])
-    metric.metric("선택형 안전 문항", f"{len(items)}개")
+    metric.metric("안전 점검 항목", f"{len(items)}개")
     status.info(
         "● 저장되지 않은 수정 있음"
         if dirty.get(practice_id, False)
         else f"✓ 저장됨 · 버전 {saved_versions.get(practice_id, '-')}"
     )
     save_col, load_col, add_col = st.columns([2, 1, 1])
+    save_label = "안전 수칙 저장" if items and all(map(is_pledge, items)) else "선택형 안전 문항 저장"
     with save_col:
-        if st.button("💾 선택형 안전 문항 저장", type="primary", use_container_width=True):
+        if st.button(f"💾 {save_label}", type="primary", use_container_width=True):
             sync_inputs()
             errors = validate_items(items)
             if errors:
@@ -215,6 +214,8 @@ def render_safety_editor():
                     saved_versions[practice_id] = new_version
                     dirty[practice_id] = False
                     versions[practice_id] = version + 1
+                    if on_saved is not None:
+                        on_saved()
                     st.session_state["safety_editor_notice"] = "안전 체크리스트를 저장했습니다."
                     st.rerun()
                 except SafetyChecklistConflictError:
@@ -249,44 +250,52 @@ def render_safety_editor():
             item["question"] = st.text_area(
                 "질문 *", value=item["question"], height=90,
                 key=f"safety_question_{practice_id}_{version}_{index}",
+                on_change=sync_inputs,
             )
             question_types = list(QUESTION_TYPE_LABELS)
             item["question_type"] = st.selectbox(
                 "문항 유형 *", question_types, index=question_types.index(item["question_type"]),
                 format_func=lambda value: QUESTION_TYPE_LABELS[value],
                 key=f"safety_question_type_{practice_id}_{version}_{index}",
+                on_change=sync_inputs,
             )
             if item["question_type"] == "yes_no":
                 item["options"] = ["예", "아니오"]
-                st.caption("선택지: 예 / 아니오")
+                st.caption("선택지: O · 올바른 행동 / X · 잘못된 행동" if is_pledge(item) else "선택지: 예 / 아니오")
             else:
                 option_text = st.text_area(
                     "선택지 * (한 줄에 하나, 2~4개)", value="\n".join(item["options"]),
                     key=f"safety_options_{practice_id}_{version}_{index}", height=110,
+                    on_change=sync_inputs,
                 )
                 item["options"] = [line.strip() for line in option_text.splitlines()]
-            answer_options = list(range(len(item["options"]))) or [0]
+            answer_labels = ["O", "X"] if is_pledge(item) else item["options"]
+            answer_options = list(range(len(answer_labels))) or [0]
             if item.get("answer") not in answer_options:
                 item["answer"] = 0
             item["answer"] = st.selectbox(
                 "정답 *", answer_options, index=answer_options.index(item["answer"]),
-                format_func=lambda value: item["options"][value] if value < len(item["options"]) else "선택지 입력 필요",
+                format_func=lambda value: answer_labels[value] if value < len(answer_labels) else "선택지 입력 필요",
                 key=f"safety_answer_{practice_id}_{version}_{index}_{item['question_type']}",
+                on_change=sync_inputs,
             )
             item["explanation"] = st.text_input(
                 "짧은 해설 *", value=item["explanation"],
                 key=f"safety_explanation_{practice_id}_{version}_{index}",
+                on_change=sync_inputs,
             )
             origins = list(ORIGIN_LABELS)
             item["origin"] = st.selectbox(
                 "항목 구분 *", origins, index=origins.index(item["origin"]),
                 format_func=lambda value: ORIGIN_LABELS[value],
                 key=f"safety_origin_{practice_id}_{version}_{index}",
+                on_change=sync_inputs,
             )
             item["source"] = st.text_input(
                 "자료 근거" + (" *" if item["origin"] == "source" else " (선택)"),
                 value=item["source"],
                 key=f"safety_source_{practice_id}_{version}_{index}",
+                on_change=sync_inputs,
             )
             up, down, remove = st.columns(3)
             if up.button("↑ 항목", key=f"safety_up_{practice_id}_{version}_{index}", disabled=index == 0):

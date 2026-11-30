@@ -91,7 +91,8 @@ def _record(snapshot):
     value = snapshot.to_dict()
     value["id"] = int(value.get("id", snapshot.id))
     value["created_at"] = _created_at(value.get("created_at"))
-    value["config_version"] = _created_at(value.get("updated_at"))
+    updated_at = value.get("updated_at")
+    value["config_version"] = updated_at.isoformat() if isinstance(updated_at, datetime) else updated_at
     if "is_published" in value:
         value["is_published"] = int(bool(value["is_published"]))
     value.pop("updated_at", None)

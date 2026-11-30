@@ -13,13 +13,15 @@ REQUIREMENTS = (
 )
 
 
-def render_publication_controls(practice_id):
+def render_publication_controls(practice_id, *, practice=None, requirements=None, on_published=None):
     notice = st.session_state.pop("publication_notice", None)
     if notice:
         st.success(notice)
     try:
-        practice = get_practice(practice_id)
-        requirements = get_publish_requirements(practice_id)
+        if practice is None:
+            practice = get_practice(practice_id)
+        if requirements is None:
+            requirements = get_publish_requirements(practice_id)
     except Exception as exc:
         st.error(f"공개 조건을 확인하지 못했습니다: {exc}")
         return
@@ -27,6 +29,7 @@ def render_publication_controls(practice_id):
     published = bool(practice["is_published"])
     st.markdown("#### 공개 준비 상태")
     st.info("현재 공개 상태: " + ("🟢 공개" if published else "🔒 비공개"))
+    st.success("✅ 기본 정보 저장됨")
     for key, label, help_text in REQUIREMENTS:
         if requirements[key]:
             st.success(f"✅ {label}")
@@ -55,9 +58,12 @@ def render_publication_controls(practice_id):
         try:
             set_practice_published(practice_id, target)
             st.session_state.pop("publication_pending", None)
-            st.session_state["publication_notice"] = (
-                "실습을 공개했습니다." if target else "실습을 비공개로 전환했습니다."
-            )
+            if target and on_published is not None:
+                on_published()
+            else:
+                st.session_state["publication_notice"] = (
+                    "실습을 공개했습니다." if target else "실습을 비공개로 전환했습니다."
+                )
             st.rerun()
         except PracticePublishError as exc:
             st.session_state.pop("publication_pending", None)

@@ -1,5 +1,6 @@
 """Pure helpers for editing and validating safety checklist items."""
 
+import re
 from copy import deepcopy
 
 
@@ -65,6 +66,21 @@ def is_choice_checklist(items):
 
 def is_correct_choice(item, selected_option):
     return selected_option == item["options"][item["answer"]]
+
+
+def normalize_pledge_statement(text):
+    """Normalize spacing and terminal punctuation without changing the action."""
+    sentence = " ".join(text.split()).rstrip(".。．!！ ")
+    if re.search(r"[?？]|[.。．!！](?=\s|[가-힣])", sentence) or not re.search(r"[가-힣]니다$", sentence):
+        return None
+    return f"{sentence}."
+
+
+def is_pledge(item):
+    return (
+        item.get("question_type") == "yes_no"
+        and normalize_pledge_statement(item.get("question", "")) is not None
+    )
 
 
 def validate_items(items):

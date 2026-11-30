@@ -1,6 +1,8 @@
 """Teacher-help queue tests; isolated from production data and OpenAI."""
 
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
+from threading import Barrier
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -79,6 +81,28 @@ class SQLiteHelpRequestTest(unittest.TestCase):
         self.assertEqual("waiting", sqlite_db.create_help_request(
             session["id"], self.practice_id, "student-a", 1, 1
         )["status"])
+
+    def test_concurrent_requests_for_same_and_different_seats(self):
+        session = self._start()
+        seats = [(1, 1), (1, 1), (2, 1)]
+        ready = Barrier(len(seats), timeout=10)
+
+        def submit(index_and_seat):
+            index, seat = index_and_seat
+            ready.wait()
+            try:
+                return sqlite_db.create_help_request(
+                    session["id"], self.practice_id, f"student-{index}", *seat,
+                )
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=len(seats)) as pool:
+            accepted = [item for item in pool.map(submit, enumerate(seats)) if item]
+        self.assertCountEqual(seats[1:], [(row["group_number"], row["seat_number"]) for row in accepted])
+        for row in accepted:
+            self.assertTrue(sqlite_db.complete_help_request(row["id"], session["id"]))
+        self.assertFalse(sqlite_db.list_pending_help_requests(session["id"]))
 
     def test_teacher_sessions_and_classes_are_isolated(self):
         first = self._start("teacher-1", "1반")

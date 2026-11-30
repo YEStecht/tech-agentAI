@@ -40,17 +40,20 @@ def render_student_help(class_session, student_session_id, stage):
         return
     position_key = f"help_position_{session['id']}"
     edit_key = f"help_edit_{session['id']}"
-    with st.container(border=True):
-        st.markdown("### 🙋 선생님 도움이 필요해?")
-        st.caption("긴급한 안전 문제라면 기다리지 말고 즉시 선생님께 직접 알려.")
+    with st.container(key="student_help"):
+        st.markdown("### 🙋 선생님께 도움 요청")
+        st.caption("긴급한 상황이면 작업을 멈추고 선생님께 직접 알려 주세요.")
         current = get_student_help_request(session["id"], student_session_id)
         if current and current.get("status") == "waiting":
+            position = st.session_state.get(position_key)
+            if position:
+                st.caption(f"{position[0]}모둠 · {position[1]}번 좌석")
             @st.fragment(run_every="7s")
             def waiting_status():
                 latest = get_student_help_request(session["id"], student_session_id)
                 if not latest or latest.get("status") != "waiting":
                     st.rerun()
-                st.info("선생님을 기다려 주세요.")
+                st.info("요청을 보냈어요. 선생님의 도움을 기다리는 중이에요.")
                 if st.button("요청 취소", key=f"help_cancel_{latest['id']}",
                              use_container_width=True):
                     cancel_help_request(latest["id"], session["id"], student_session_id)
@@ -58,7 +61,7 @@ def render_student_help(class_session, student_session_id, stage):
             waiting_status()
             return
         if current and current.get("status") == "completed":
-            st.success("선생님이 도움 요청을 처리했어. 필요하면 다시 요청할 수 있어.")
+            st.success("도움 요청이 해결됐어요. 필요하면 다시 요청할 수 있어요.")
 
         saved = st.session_state.get(position_key)
         if saved:
@@ -68,7 +71,7 @@ def render_student_help(class_session, student_session_id, stage):
                 st.session_state[edit_key] = True
 
         if saved and not st.session_state.get(edit_key):
-            label_col, edit_col = st.columns([5, 1])
+            label_col, edit_col = st.columns([2, 1])
             label_col.markdown(f"**{saved[0]}모둠 · {saved[1]}번 좌석**")
             if edit_col.button("수정", key=f"help_edit_button_{session['id']}"):
                 st.session_state[edit_key] = True
@@ -90,8 +93,7 @@ def render_student_help(class_session, student_session_id, stage):
             return
 
         editing = bool(saved)
-        st.caption("모둠과 좌석 번호를 입력해 주세요.")
-        with st.form(f"help_position_form_{session['id']}"):
+        with st.form(f"help_position_form_{session['id']}", border=False):
             group_col, seat_col = st.columns(2)
             group = group_col.text_input("모둠", value=str(saved[0]) if saved else "")
             seat = seat_col.text_input("좌석 번호", value=str(saved[1]) if saved else "")

@@ -6,7 +6,7 @@ from typing import Literal
 from agents import Agent, FileSearchTool, Runner, SQLiteSession, set_default_openai_key
 from pydantic import BaseModel, Field, ValidationError
 
-from agent_service import get_setting
+from agent_service import STUDENT_RUN_CONFIG, get_setting
 
 
 class SafetyTurn(BaseModel):
@@ -49,7 +49,7 @@ def create_safety_agent(vector_store_id: str, safety_items):
 
 
 def _run_safety_turn(agent, prompt: str, session: SQLiteSession) -> SafetyTurn:
-    output = Runner.run_sync(agent, prompt, session=session).final_output
+    output = Runner.run_sync(agent, prompt, session=session, run_config=STUDENT_RUN_CONFIG).final_output
     try:
         if isinstance(output, SafetyTurn):
             return output

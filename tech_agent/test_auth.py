@@ -51,16 +51,11 @@ class PermissionTest(unittest.TestCase):
     def test_teacher_page_defaults_to_class_management_and_hides_school_input(self):
         source = (Path(__file__).parent / "teacher.py").read_text(encoding="utf-8")
         self.assertIn(
-            'menus = ["🏫 수업 운영", "🧩 실습 관리", "📊 학습 통계"]', source
+            'menus = ["수업 운영", "실습 관리", "학습 통계"]', source
         )
         self.assertIn('key="teacher_menu"', source)
         self.assertIn('actor["role"] in {"super_admin", "admin"}', source)
-        self.assertIn('set_teacher_role(actor, email,', source)
-        self.assertIn('조회 계정 {len(teachers)}명', source)
-        self.assertIn("{' (나)' if is_me else ''}", source)
-        self.assertIn('st.caption("🔒 권한 변경 불가")', source)
-        self.assertIn('"admin": "공동 관리자"', source)
-        self.assertIn('(actor["role"] == "admin" and is_me)', source)
+        self.assertIn('render_teacher_permissions(actor)', source)
         self.assertNotIn('st.text_input("학교 식별자"', source)
 
     def test_missing_admin_setting_fails_closed(self):
