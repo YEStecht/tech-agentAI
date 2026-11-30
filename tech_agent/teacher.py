@@ -13,6 +13,7 @@ from secure_database import (
 import secure_database
 from teacher_permissions import (
     add_teacher, authorize, delete_teacher, list_teachers, set_teacher_active,
+    set_teacher_role,
 )
 from knowledge_service import (
     create_vector_store, upload_and_index, delete_indexed_file,
@@ -75,14 +76,19 @@ init_db()
 
 with st.sidebar:
     st.header("🧑‍🏫 교사 메뉴")
-    menus = ["🧩 실습 관리", "🙋 도움 요청 관리", "📊 학습 통계"]
-    if actor["role"] == "admin":
+    menus = ["🏫 수업 운영", "🧩 실습 관리", "📊 학습 통계"]
+    if actor["role"] in {"super_admin", "admin"}:
         menus.append("👥 교사 권한 관리")
-    menu = st.radio("이동할 메뉴", menus)
+    if st.session_state.get("teacher_menu_actor") != actor["email"]:
+        st.session_state.teacher_menu_actor = actor["email"]
+        st.session_state.teacher_menu = menus[0]
+    menu = st.radio("이동할 메뉴", menus, key="teacher_menu")
     st.divider()
     st.caption(f"로그인 · {actor['email']}")
     if st.button("로그아웃", use_container_width=True):
         st.session_state.pop("firebase_id_token", None)
+        st.session_state.pop("teacher_menu", None)
+        st.session_state.pop("teacher_menu_actor", None)
         secure_database.set_actor(None)
         st.session_state["firebase_logout_requested"] = True
         st.rerun()
@@ -264,10 +270,10 @@ if menu == "🧩 실습 관리":
     st.subheader("⑤ 실습 공개")
     render_publication_controls(selected_id)
 
-elif menu == "🙋 도움 요청 관리":
+elif menu == "🏫 수업 운영":
     from help_request_ui import render_help_management
 
-    render_help_management(st.session_state.get("firebase_id_token"))
+    render_help_management(st.session_state.get("firebase_id_token"), actor)
 
 elif menu == "📊 학습 통계":
     from statistics_ui import render_statistics_dashboard
@@ -277,32 +283,58 @@ elif menu == "📊 학습 통계":
 else:
     st.subheader("👥 교사 권한 관리")
     st.caption("이 화면은 웹앱 접근 권한을 관리합니다. Google 계정 자체는 변경하거나 삭제하지 않습니다.")
-    with st.container(border=True):
-        st.markdown("**🛡️ 최고 관리자**")
-        st.write(admin_email())
-        st.caption("ADMIN_EMAIL 설정으로 보호됨 · 항상 활성 · 비활성화 및 삭제 불가")
     with st.form("add_teacher", clear_on_submit=True):
         teacher_email = st.text_input("교사 Google 이메일")
-        school_id = st.text_input("학교 식별자", help="같은 값을 가진 승인 교사끼리 자료를 공동 관리합니다.")
         if st.form_submit_button("교사 등록", type="primary"):
             try:
-                add_teacher(actor, teacher_email, school_id)
+                add_teacher(actor, teacher_email)
                 st.success("교사를 등록했습니다.")
                 st.rerun()
             except ValueError as exc:
                 st.warning(str(exc))
-    teachers = [
-        teacher for teacher in list_teachers(actor)
-        if str(teacher.get("email", "")).casefold() != admin_email().casefold()
-    ]
-    if not teachers:
-        st.info("등록된 일반 교사가 없습니다.")
+    teachers = list_teachers(actor)
+    counts = {
+        role: sum(teacher["role"] == role for teacher in teachers)
+        for role in ("super_admin", "admin", "teacher")
+    }
+    st.caption(
+        f"조회 계정 {len(teachers)}명 · 최고 관리자 {counts['super_admin']}명 · "
+        f"공동 관리자 {counts['admin']}명 · 일반 교사 {counts['teacher']}명"
+    )
     for teacher in teachers:
         email = teacher.get("email", "")
+        role = teacher["role"]
+        is_me = email == actor["email"]
+        read_only = role == "super_admin" or (actor["role"] == "admin" and is_me)
         with st.container(border=True):
-            st.markdown(f"**{email}**")
-            st.write(f"학교 식별자 · {teacher.get('school_id', '-')}")
-            st.caption(f"상태 · {'🟢 활성' if teacher.get('active') else '⚪ 비활성'} · 등록일 {teacher.get('created_at', '-')}")
+            st.markdown(f"**{email}{' (나)' if is_me else ''}**")
+            role_label = {"super_admin": "최고 관리자", "admin": "공동 관리자", "teacher": "일반 교사"}[role]
+            st.write(f"현재 권한 · {role_label}")
+            st.caption(f"상태 · {'🟢 활성' if teacher.get('active') else '⚪ 비활성'}")
+            if read_only:
+                st.caption("🔒 권한 변경 불가")
+                continue
+            if actor["role"] in {"super_admin", "admin"}:
+                change_role_label = "관리자 권한 회수" if role == "admin" else "공동 관리자 권한 부여"
+                role_key = f"confirm_teacher_role_{teacher['id']}"
+                if st.button(change_role_label, key=f"role_{teacher['id']}", use_container_width=True):
+                    st.session_state[role_key] = True
+                if st.session_state.get(role_key):
+                    if role == "teacher":
+                        st.warning(
+                            "공동 관리자 권한을 부여하면 해당 교사는 교사 등록 및 관리, 전체 AI 사용량 확인, "
+                            "AI 서비스 중지 및 재개 기능을 이용할 수 있습니다."
+                        )
+                    else:
+                        st.warning("관리자 권한을 회수하면 일반 교사로 전환되며 기존 자료와 활동 데이터는 유지됩니다.")
+                    role_confirm, role_cancel = st.columns(2)
+                    if role_confirm.button("변경 확인", key=f"role_confirm_{teacher['id']}", type="primary"):
+                        set_teacher_role(actor, email, "teacher" if role == "admin" else "admin")
+                        st.session_state.pop(role_key, None)
+                        st.rerun()
+                    if role_cancel.button("취소", key=f"role_cancel_{teacher['id']}"):
+                        st.session_state.pop(role_key, None)
+                        st.rerun()
             active_col, delete_col = st.columns(2)
             if active_col.button(
                 "비활성화" if teacher.get("active") else "활성화",

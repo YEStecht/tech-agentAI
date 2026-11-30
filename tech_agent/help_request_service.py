@@ -3,7 +3,9 @@
 import re
 import secrets
 import string
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from deployment_settings import get_positive_int
 
 
 MIN_GROUPS = 1
@@ -18,6 +20,23 @@ _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def session_expiry(started_at=None):
+    start = datetime.fromisoformat(str(started_at).replace("Z", "+00:00")) \
+        if started_at else datetime.now(timezone.utc)
+    return (start + timedelta(hours=get_positive_int("CLASS_SESSION_HOURS", 12))).isoformat()
+
+
+def session_is_current(session, now=None):
+    if not session or not session.get("active"):
+        return False
+    current = now or datetime.now(timezone.utc)
+    expiry = session.get("expires_at") or session_expiry(session.get("started_at"))
+    try:
+        return current < datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
 
 
 def validate_settings(class_label, group_count, max_seats):

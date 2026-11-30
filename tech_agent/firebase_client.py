@@ -1,6 +1,7 @@
 """Firebase Admin SDK initialization and Cloud Firestore client access."""
 
 import os
+import threading
 from pathlib import Path
 
 import firebase_admin
@@ -8,9 +9,30 @@ from firebase_admin import credentials, firestore
 
 
 LOCAL_CREDENTIAL_PATH = Path(__file__).resolve().parent / ".credentials" / "firebase-admin.json"
+_INITIALIZE_LOCK = threading.Lock()
 
 
 def _initialize_firebase_app():
+    try:
+        import streamlit as st
+        secret = st.secrets.get("firebase_service_account")
+    except (FileNotFoundError, KeyError):
+        secret = None
+
+    if secret:
+        try:
+            values = {key: str(value) for key, value in dict(secret).items()}
+            private_key = values.get("private_key", "").replace("\\n", "\n")
+            values["private_key"] = private_key
+            required = {"project_id", "client_email", "private_key"}
+            if not required.issubset(values) or "BEGIN PRIVATE KEY" not in private_key:
+                raise ValueError("required service-account fields are missing")
+            return firebase_admin.initialize_app(credentials.Certificate(values))
+        except Exception as exc:
+            raise RuntimeError(
+                "Streamlit Secrets의 firebase_service_account 설정이 올바르지 않습니다."
+            ) from exc
+
     credential_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
 
     if credential_path:
@@ -36,7 +58,11 @@ def get_firebase_app():
     try:
         return firebase_admin.get_app()
     except ValueError:
-        return _initialize_firebase_app()
+        with _INITIALIZE_LOCK:
+            try:
+                return firebase_admin.get_app()
+            except ValueError:
+                return _initialize_firebase_app()
 
 
 def get_firestore_client():

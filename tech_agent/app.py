@@ -2,6 +2,7 @@ import logging
 import os
 import random
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,11 +14,14 @@ from agent_service import (
     validated_material_references,
 )
 from database import (
-    create_learning_session, get_student_practice_data, init_db, list_published_practices,
+    create_learning_session, get_student_practice_data, init_db,
     mark_learning_safety, record_learning_question, record_question_answer,
     get_relevant_improvement_cases,
     get_student_material_catalog, get_student_material_page,
+    reserve_ai_request, join_class_session, validate_student_ai_access,
 )
+from ai_usage import AIUsageLimitError, configured_limits, reservation_time
+from help_request_service import normalize_code
 from image_service import prepare_image
 from safety_agent_service import (
     create_safety_agent, evaluate_safety_answer, generate_safety_questions,
@@ -48,6 +52,32 @@ st.markdown(
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 SESSION_DB = Path(__file__).resolve().parent.parent / ".local_data" / "student_conversations.db"
+
+
+@contextmanager
+def paid_call(request_id):
+    class_session = st.session_state.get("class_session")
+    practice_id = st.session_state.get("selected_practice_id")
+    if not class_session or int(class_session.get("practice_id", -1)) != int(practice_id or -2):
+        raise AIUsageLimitError("활성 수업 참여가 필요합니다.")
+    if st.session_state.get("student_ai_request_in_progress"):
+        raise AIUsageLimitError("AI가 이전 요청을 처리하고 있습니다. 잠시 기다려 주세요.")
+    st.session_state.student_ai_request_in_progress = True
+    session_id = st.session_state.get("student_usage_session_id")
+    if not session_id:
+        session_id = uuid.uuid4().hex
+        st.session_state.student_usage_session_id = session_id
+    try:
+        reserved_at, day = reservation_time()
+        reserve_ai_request(
+            session_id, request_id, reserved_at, day, configured_limits(),
+            class_session["id"], practice_id,
+        )
+        yield
+    finally:
+        st.session_state.student_ai_request_in_progress = False
+
+
 try:
     init_db()
 except Exception:
@@ -94,6 +124,7 @@ def leave_practice():
         "safety_option_orders",
         "learning_started_at",
         "learning_session_id",
+        "class_session",
     ):
         st.session_state.pop(key, None)
     for key in list(st.session_state):
@@ -104,29 +135,52 @@ def leave_practice():
 
 st.title("🛠️ 기술 실습 AI 도우미")
 st.session_state.setdefault("selected_practice_id", None)
-
-if st.session_state.selected_practice_id is None:
-    st.caption("오늘 진행할 실습을 선택하세요.")
-    st.subheader("실습 선택")
+class_session = st.session_state.get("class_session")
+if class_session:
     try:
-        practices = list_published_practices()
+        valid_class = validate_student_ai_access(
+            class_session["id"], class_session["practice_id"]
+        )
     except Exception:
-        logger.exception("공개 실습 조회 실패")
-        st.error("실습 목록을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
-        st.stop()
-    if not practices:
-        st.info("지금 참여할 수 있는 공개 실습이 없어요. 선생님께 확인해 주세요.")
-        st.stop()
-    for practice in practices:
-        with st.container(border=True):
-            st.markdown(f"### {practice['title']}")
-            st.write(practice.get("description") or "실습 설명이 아직 없습니다.")
-            if st.button("실습 시작", key=f"start_practice_{practice['id']}", type="primary"):
-                st.session_state.selected_practice_id = practice["id"]
-                reset_conversation(practice["id"], reset_learning_session=True)
-                reset_safety_check(practice["id"])
+        valid_class = False
+    if not valid_class:
+        leave_practice()
+        class_session = None
+
+if not class_session:
+    st.caption("선생님이 안내한 6자리 수업 참여 코드를 입력해 주세요.")
+    attempts = [value for value in st.session_state.get("class_join_failures", [])
+                if (datetime.now(timezone.utc) - datetime.fromisoformat(value)).total_seconds() < 60]
+    st.session_state.class_join_failures = attempts
+    with st.form("class_join_form"):
+        code = st.text_input("수업 참여 코드", max_chars=6).upper()
+        submitted = st.form_submit_button("수업 참여", type="primary", use_container_width=True)
+    if submitted:
+        if len(attempts) >= 5:
+            st.warning("참여 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            try:
+                joined = join_class_session(normalize_code(code))
+            except Exception:
+                logger.exception("수업 참여 코드 확인 실패")
+                joined = None
+            if not joined:
+                st.session_state.class_join_failures.append(datetime.now(timezone.utc).isoformat())
+                st.warning("유효한 수업 코드를 확인해 주세요. 종료되거나 만료된 수업에는 참여할 수 없습니다.")
+            else:
+                st.session_state.class_session = joined
+                st.session_state.selected_practice_id = int(joined["practice_id"])
+                st.session_state.pop("class_join_failures", None)
+                reset_conversation(int(joined["practice_id"]), reset_learning_session=True)
+                reset_safety_check(int(joined["practice_id"]))
                 st.rerun()
     st.stop()
+
+st.session_state.selected_practice_id = int(class_session["practice_id"])
+if "student_session_id" not in st.session_state:
+    reset_conversation(int(class_session["practice_id"]), reset_learning_session=True)
+if "safety_agent_session" not in st.session_state:
+    reset_safety_check(int(class_session["practice_id"]))
 
 practice_id = st.session_state.selected_practice_id
 try:
@@ -137,7 +191,7 @@ except Exception:
 
 if not student_data:
     st.error("이 실습은 현재 이용할 수 없어요. 비공개로 전환되었거나 자료를 불러오지 못했습니다.")
-    if st.button("실습 선택으로 돌아가기", key="return_from_unavailable"):
+    if st.button("수업 나가기", key="return_from_unavailable"):
         leave_practice()
         st.rerun()
     st.stop()
@@ -163,7 +217,7 @@ record_stat(
 st.subheader(f"📘 {practice['title']}")
 st.caption("안전 점검 · 제작 질문 · AI 자가 진단")
 
-if st.button("← 실습 선택으로 돌아가기", key="return_to_practices"):
+if st.button("← 수업 나가기", key="return_to_practices"):
     leave_practice()
     st.rerun()
 
@@ -260,10 +314,13 @@ if not st.session_state.safety_complete:
     if not st.session_state.safety_questions:
         if st.button("AI 안전 점검 시작", type="primary", use_container_width=True):
             try:
-                st.session_state.safety_questions = generate_safety_questions(
-                    safety_agent, st.session_state.safety_agent_session
-                )
+                with paid_call(f"safety-generate-{uuid.uuid4().hex}"):
+                    st.session_state.safety_questions = generate_safety_questions(
+                        safety_agent, st.session_state.safety_agent_session
+                    )
                 st.rerun()
+            except AIUsageLimitError as exc:
+                st.warning(str(exc))
             except Exception:
                 logger.exception("안전 질문 생성 실패")
                 st.error("안전 질문을 불러오지 못했어요. 확인한 체크 항목은 그대로 유지됩니다.")
@@ -278,10 +335,13 @@ if not st.session_state.safety_complete:
     safety_answer = st.chat_input("안전한 행동을 설명해 보세요.", key="safety_chat_input")
     if safety_answer:
         try:
-            turn = evaluate_safety_answer(
-                safety_agent, current_question, safety_answer,
-                st.session_state.safety_agent_session,
-            )
+            with paid_call(f"safety-answer-{uuid.uuid4().hex}"):
+                turn = evaluate_safety_answer(
+                    safety_agent, current_question, safety_answer,
+                    st.session_state.safety_agent_session,
+                )
+        except AIUsageLimitError as exc:
+            st.warning(str(exc))
         except Exception:
             logger.exception("안전 답변 판정 실패")
             st.error("답변을 확인하지 못했어요. 현재 진행 상태는 그대로 유지됩니다.")
@@ -401,7 +461,7 @@ try:
     from student_help_ui import render_student_help
 
     render_student_help(
-        practice_id, st.session_state.learning_session_id, detected_stage
+        st.session_state.class_session, st.session_state.learning_session_id, detected_stage
     )
 except Exception:
     logger.exception("교사 도움 요청 화면 처리 실패")
@@ -448,6 +508,10 @@ st.caption(
     "개인정보를 제거한 질문과 AI 답변은 담당 교사의 수업 개선을 위해 기록될 수 있어요. "
     "이름·학번·연락처는 입력하지 마세요."
 )
+st.caption(
+    "질문과 첨부 이미지는 AI 서비스에 전달됩니다. 얼굴 사진은 올리지 마세요. "
+    "서버가 다시 시작되면 이전 대화 문맥이 초기화될 수 있습니다."
+)
 submission = st.chat_input(
     "어려운 점을 쓰거나 제작물 사진을 첨부해 주세요.",
     accept_file=True,
@@ -492,30 +556,33 @@ if submission:
             st.session_state[stage_conflict_key] = False
             stage_status.caption("📍 AI 판단 · 현재 질문의 단계를 파악하고 있어요")
             try:
-                guidance = []
-                try:
-                    previous_questions = "\n".join(
-                        message.get("content", "") for message in st.session_state.messages[:-1]
-                        if message.get("role") == "user"
+                with paid_call(event_id):
+                    guidance = []
+                    try:
+                        previous_questions = "\n".join(
+                            message.get("content", "") for message in st.session_state.messages[:-1]
+                            if message.get("role") == "user"
+                        )
+                        guidance = get_relevant_improvement_cases(
+                            practice_id, display_question, previous_questions[-1000:],
+                            current_stage.get("stage_title") if current_stage else None,
+                            classify_question(display_question),
+                        )
+                    except Exception:
+                        logger.exception("답변 개선 사례 조회 실패")
+                    try:
+                        material_catalog = get_student_material_catalog(practice_id)
+                    except Exception:
+                        logger.exception("시각 자료 목록 조회 실패")
+                    turn = ask_agent(
+                        agent, display_question, student_data["stages"],
+                        st.session_state.agent_session, image, image_mime_type,
+                        selected_stage=current_stage,
+                        guidance=guidance,
+                        material_catalog=material_catalog,
                     )
-                    guidance = get_relevant_improvement_cases(
-                        practice_id, display_question, previous_questions[-1000:],
-                        current_stage.get("stage_title") if current_stage else None,
-                        classify_question(display_question),
-                    )
-                except Exception:
-                    logger.exception("답변 개선 사례 조회 실패")
-                try:
-                    material_catalog = get_student_material_catalog(practice_id)
-                except Exception:
-                    logger.exception("시각 자료 목록 조회 실패")
-                turn = ask_agent(
-                    agent, display_question, student_data["stages"],
-                    st.session_state.agent_session, image, image_mime_type,
-                    selected_stage=current_stage,
-                    guidance=guidance,
-                    material_catalog=material_catalog,
-                )
+            except AIUsageLimitError as exc:
+                st.warning(str(exc))
             except Exception:
                 logger.exception("학생 AI 응답 처리 실패")
                 st.error("답변을 불러오지 못했어요. 잠시 후 다시 시도하거나 선생님께 알려 주세요.")

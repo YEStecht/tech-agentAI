@@ -38,6 +38,11 @@ st.session_state.setdefault("test_guidance_failure", False)
 st.session_state.setdefault("test_material_failure", False)
 st.session_state.setdefault("test_help_active", False)
 st.session_state.setdefault("test_help_status", None)
+st.session_state.setdefault("test_help_create_failure", False)
+st.session_state.setdefault("class_session", {
+    "id": "class-1", "practice_id": 1, "class_label": "1반", "join_code": "ABC123",
+    "group_count": 2, "max_seats": 3, "active": True,
+})
 
 PRACTICES = {
     1: {"id": 1, "title": "공개 실습 A", "description": "설명 A", "is_published": 1, "vector_store_id": "vs_1"},
@@ -89,6 +94,10 @@ class FakeSession:
 database.list_published_practices = list_published
 database.get_student_practice_data = get_student_data
 database.init_db = lambda: None
+database.validate_student_ai_access = lambda session_id, practice_id: (
+    session_id in {"class-1", "class-2"} and practice_id == 1 and st.session_state.test_public[1]
+)
+database.join_class_session = lambda code: st.session_state.class_session if code == "ABC123" else None
 def create_learning_session(practice_id, session_id, started_at):
     if st.session_state.test_stat_failure:
         raise RuntimeError("mock statistics failure")
@@ -115,6 +124,7 @@ database.create_learning_session = create_learning_session
 database.mark_learning_safety = mark_learning_safety
 database.record_learning_question = record_learning_question
 database.record_question_answer = record_question_answer
+database.reserve_ai_request = lambda *args, **kwargs: True
 def get_guidance(practice_id, question, conversation_context="", stage_title=None, question_type=None):
     if st.session_state.test_guidance_failure:
         raise RuntimeError("mock guidance failure")
@@ -140,14 +150,18 @@ HELP_SESSION = {"id": "class-1", "practice_id": 1, "class_label": "1반", "join_
                 "group_count": 2, "max_seats": 3, "active": True}
 database.has_active_help_session = lambda practice_id: st.session_state.test_help_active
 database.join_help_session = lambda practice_id, code: HELP_SESSION if code == "ABC123" and st.session_state.test_help_active else None
-database.get_help_session = lambda session_id: ({**HELP_SESSION, "active": st.session_state.test_help_active}
-                                                if session_id == "class-1" else None)
+database.get_help_session = lambda session_id: ({**HELP_SESSION, "id": session_id,
+                                                  "active": st.session_state.test_help_active}
+                                                if session_id in {"class-1", "class-2"} else None)
+database.is_help_request_enabled = lambda session_id: st.session_state.test_help_active
 def get_help_request(session_id, student_session_id):
     status = st.session_state.test_help_status
     return ({"id": "request-1", "class_session_id": session_id,
              "student_session_id": student_session_id, "status": status} if status else None)
 database.get_student_help_request = get_help_request
 def create_help(*args, **kwargs):
+    if st.session_state.test_help_create_failure:
+        raise ValueError("mock help request failure")
     st.session_state.test_help_status = "waiting"
     st.session_state.test_help_create_calls = st.session_state.get("test_help_create_calls", 0) + 1
     return get_help_request(args[0], args[2])
@@ -418,14 +432,12 @@ class StudentAppTest(unittest.TestCase):
         self.assertTrue(app.session_state.practice_started)
         return app
 
-    def test_selection_data_session_switch_and_private_access_block(self):
+    def test_class_session_auto_enters_linked_practice_and_blocks_private_access(self):
         app = AppTest.from_string(APP_SOURCE).run(timeout=10)
-        visible = " ".join(item.value for item in app.markdown)
+        visible = " ".join(item.value for item in [*app.markdown, *app.subheader])
         self.assertIn("공개 실습 A", visible)
-        self.assertIn("공개 실습 B", visible)
+        self.assertNotIn("공개 실습 B", visible)
         self.assertNotIn("비공개 실습", visible)
-
-        self._button(app, "start_practice_1").click().run()
         first_session = app.session_state.student_session_id
         first_safety_session = app.session_state.safety_session_id
         self.assertTrue(first_session.startswith("practice-1-"))
@@ -493,32 +505,19 @@ class StudentAppTest(unittest.TestCase):
         self.assertNotIn("detected_stage_1", app.session_state)
         self.assertEqual(1, len(app.session_state.test_stat_sessions))
 
-        self._button(app, "return_to_practices").click().run()
-        self._button(app, "start_practice_2").click().run()
-        second_session = app.session_state.student_session_id
-        self.assertTrue(second_session.startswith("practice-2-"))
-        self.assertNotEqual(first_session, second_session)
-        self.assertFalse(app.session_state.safety_complete)
-        self.assertEqual([], app.session_state.safety_questions)
-        self.assertEqual([], app.session_state.messages)
-        self.assertEqual(2, len(app.session_state.test_stat_sessions))
-        self.assertTrue(any(item.key == "student_safety_check_2_0" for item in app.checkbox))
-        self.assertTrue(any("모든 안전 항목" in item.value for item in app.info))
-
-        app.session_state.test_public = {1: True, 2: False, 3: False}
+        app.session_state.test_public = {1: False, 2: True, 3: False}
         app.run()
-        self.assertTrue(any("현재 이용할 수 없어요" in item.value for item in app.error))
+        self.assertTrue(any(item.label == "수업 참여 코드" for item in app.text_input))
         self.assertEqual(0, len(app.chat_input))
 
-    def test_no_published_practices(self):
+    def test_missing_class_session_requires_code(self):
         app = AppTest.from_string(APP_SOURCE)
-        app.session_state.test_public = {1: False, 2: False, 3: False}
+        app.session_state.class_session = None
         app.run(timeout=10)
-        self.assertTrue(any("공개 실습이 없어요" in item.value for item in app.info))
+        self.assertTrue(any(item.label == "수업 참여 코드" for item in app.text_input))
 
     def test_photo_only_combined_cancel_invalid_and_agent_failure(self):
         app = AppTest.from_string(APP_SOURCE).run()
-        self._button(app, "start_practice_1").click().run()
         self._complete_safety(app)
         image = test_image_bytes()
 
@@ -553,7 +552,6 @@ class StudentAppTest(unittest.TestCase):
 
     def test_guidance_lookup_failure_keeps_student_answer_working(self):
         app = AppTest.from_string(APP_SOURCE).run(timeout=10)
-        self._button(app, "start_practice_1").click().run()
         self._complete_safety(app)
         app.session_state.test_guidance_failure = True
         app.chat_input[0].set_value("어떻게 조립하나요?").run()
@@ -562,7 +560,6 @@ class StudentAppTest(unittest.TestCase):
 
     def test_material_image_failure_keeps_text_answer_working(self):
         app = AppTest.from_string(APP_SOURCE).run(timeout=10)
-        self._button(app, "start_practice_1").click().run()
         self._complete_safety(app)
         app.session_state.test_material_failure = True
         app.chat_input[0].set_value("어떻게 조립하나요?").run()
@@ -571,21 +568,74 @@ class StudentAppTest(unittest.TestCase):
 
     def test_help_request_flow_preserves_chat_and_does_not_call_ai(self):
         app = AppTest.from_string(APP_SOURCE).run(timeout=10)
-        self._button(app, "start_practice_1").click().run()
         self._complete_safety(app)
+        self.assertFalse(any(item.label == "모둠" for item in app.text_input))
         app.session_state.test_help_active = True
         app.run(timeout=10)
         self.assertTrue(any("선생님 도움이 필요해" in item.value for item in app.markdown))
-        next(item for item in app.text_input if item.label == "수업 코드").set_value("ABC123")
-        self._button_label(app, "코드 확인").click().run(timeout=10)
-        next(item for item in app.selectbox if item.label == "모둠 번호").select(2)
-        next(item for item in app.selectbox if item.label == "좌석 번호").select(3)
-        self._button_label(app, "수업 참여").click().run(timeout=10)
-        self._button_label(app, "선생님 도움 요청").click().run(timeout=10)
+        group = next(item for item in app.text_input if item.label == "모둠")
+        seat = next(item for item in app.text_input if item.label == "좌석 번호")
+        self.assertEqual("", group.value)
+        self.assertEqual("", seat.value)
+        self.assertFalse(self._button_label(app, "도움 요청하기").disabled)
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
+        self.assertEqual(0, app.session_state.get("test_help_create_calls", 0))
+        self.assertTrue(app.warning)
+        group.set_value("1.5")
+        seat.set_value("1")
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
+        self.assertEqual(0, app.session_state.get("test_help_create_calls", 0))
+        self.assertTrue(app.warning)
+        next(item for item in app.text_input if item.label == "모둠").set_value("3")
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
+        self.assertEqual(0, app.session_state.get("test_help_create_calls", 0))
+        self.assertTrue(app.warning)
+        self.assertEqual("3", next(item for item in app.text_input if item.label == "모둠").value)
+        app.session_state.class_session = {**dict(app.session_state.class_session), "id": "class-2"}
+        app.run(timeout=10)
+        self.assertEqual("", next(item for item in app.text_input if item.label == "모둠").value)
+        self.assertEqual("", next(item for item in app.text_input if item.label == "좌석 번호").value)
+        next(item for item in app.text_input if item.label == "모둠").set_value("2")
+        next(item for item in app.text_input if item.label == "좌석 번호").set_value("3")
+        app.session_state.test_help_create_failure = True
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
+        self.assertNotIn("help_position_class-2", app.session_state)
+        app.session_state.test_help_create_failure = False
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
         self.assertEqual("waiting", app.session_state.test_help_status)
         self.assertEqual(1, app.session_state.test_help_create_calls)
+        self.assertEqual((2, 3), tuple(app.session_state["help_position_class-2"]))
+        self.assertFalse(any(item.label == "수정" for item in app.button))
+        self._button_label(app, "요청 취소").click().run(timeout=10)
+        self.assertFalse(any(item.label == "모둠" for item in app.text_input))
+        self.assertTrue(any("2모둠 · 3번 좌석" in item.value for item in app.markdown))
+        self._button_label(app, "도움 요청하기").click().run(timeout=10)
+        self.assertEqual(2, app.session_state.test_help_create_calls)
         self.assertEqual([], app.session_state.messages)
         self.assertNotIn("test_agent_call", app.session_state)
+
+    def test_saved_help_position_can_be_edited_without_creating_request(self):
+        app = AppTest.from_string(APP_SOURCE).run(timeout=10)
+        self._complete_safety(app)
+        app.session_state.test_help_active = True
+        app.session_state["help_position_class-1"] = (1, 1)
+        app.run(timeout=10)
+
+        self._button_label(app, "수정").click().run(timeout=10)
+        group = next(item for item in app.text_input if item.label == "모둠")
+        seat = next(item for item in app.text_input if item.label == "좌석 번호")
+        self.assertEqual(("1", "1"), (group.value, seat.value))
+        group.set_value("2")
+        seat.set_value("3")
+        self._button_label(app, "취소").click().run(timeout=10)
+        self.assertEqual((1, 1), tuple(app.session_state["help_position_class-1"]))
+
+        self._button_label(app, "수정").click().run(timeout=10)
+        next(item for item in app.text_input if item.label == "모둠").set_value("2")
+        next(item for item in app.text_input if item.label == "좌석 번호").set_value("3")
+        self._button_label(app, "저장").click().run(timeout=10)
+        self.assertEqual((2, 3), tuple(app.session_state["help_position_class-1"]))
+        self.assertEqual(0, app.session_state.get("test_help_create_calls", 0))
 
 
 if __name__ == "__main__":

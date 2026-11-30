@@ -5,7 +5,7 @@ from contextvars import ContextVar
 
 import database as _database
 from auth import AuthenticationError, Identity, verify_id_token
-from teacher_permissions import authorize
+from teacher_permissions import authorize, operational_school_id
 
 
 _actor = ContextVar("teacher_actor", default=None)
@@ -47,7 +47,7 @@ def _call(name, *args, **kwargs):
 
 def _can_access(practice):
     actor = _require_actor()
-    return actor["role"] == "admin" or (
+    return actor["role"] == "super_admin" or (
         practice and practice.get("school_id") == actor.get("school_id")
     )
 
@@ -61,7 +61,10 @@ def _require_practice(practice_id):
 
 def create_practice(title, description=""):
     actor = _require_actor()
-    return _database.create_practice(title, description, actor.get("school_id"))
+    school_id = actor.get("school_id")
+    if actor["role"] == "super_admin":
+        school_id = operational_school_id()
+    return _database.create_practice(title, description, school_id)
 
 
 def list_practices():
@@ -183,7 +186,7 @@ def _require_help_session(session_id):
     if not session:
         raise ValueError("수업 세션을 찾을 수 없습니다.")
     _require_practice(session["practice_id"])
-    if actor.get("role") != "admin" and session.get("teacher_uid") != actor["uid"]:
+    if actor.get("role") != "super_admin" and session.get("teacher_uid") != actor["uid"]:
         raise AuthenticationError("다른 교사의 수업을 관리할 권한이 없습니다.")
     return session
 
@@ -201,4 +204,21 @@ def list_pending_help_requests(session_id):
 def complete_help_request(request_id, session_id):
     _require_help_session(session_id)
     return _database.complete_help_request(request_id, session_id)
+
+
+def get_ai_service_status(day):
+    actor = _require_actor()
+    if actor.get("role") not in {"super_admin", "admin"}:
+        raise AuthenticationError("관리자만 AI 서비스 상태를 확인할 수 있습니다.")
+    return {
+        **_database.get_ai_service_status(day),
+        "active_classes": _database.count_active_class_sessions(),
+    }
+
+
+def set_ai_service_enabled(enabled):
+    actor = _require_actor()
+    if actor.get("role") not in {"super_admin", "admin"}:
+        raise AuthenticationError("관리자만 학생 AI 서비스를 변경할 수 있습니다.")
+    return _database.set_ai_service_enabled(enabled, actor)
 

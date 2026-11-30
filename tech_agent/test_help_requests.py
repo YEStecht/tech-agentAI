@@ -88,7 +88,10 @@ class SQLiteHelpRequestTest(unittest.TestCase):
         self.assertEqual("a", sqlite_db.list_pending_help_requests(first["id"])[0]["student_session_id"])
         self.assertEqual("b", sqlite_db.list_pending_help_requests(second["id"])[0]["student_session_id"])
         sqlite_db.save_help_settings(self.practice_id, "teacher-1", False, "1반", 3, 4)
-        self.assertIsNone(sqlite_db.join_help_session(self.practice_id, first["join_code"]))
+        self.assertIsNotNone(sqlite_db.join_help_session(self.practice_id, first["join_code"]))
+        self.assertFalse(sqlite_db.is_help_request_enabled(first["id"]))
+        with self.assertRaises(ValueError):
+            sqlite_db.create_help_request(first["id"], self.practice_id, "c", 1, 2)
         self.assertIsNotNone(sqlite_db.join_help_session(self.practice_id, second["join_code"]))
 
 
@@ -116,6 +119,14 @@ class FirestoreHelpRequestTest(unittest.TestCase):
         session = firestore_db.start_help_session(
             self.practice_id, "teacher-1", "teacher@example.com", "school-a"
         )
+        firestore_db.save_help_settings(self.practice_id, "teacher-1", False, "1반", 2, 3)
+        self.assertEqual(session["id"], firestore_db.join_class_session(session["join_code"])["id"])
+        self.assertFalse(firestore_db.is_help_request_enabled(session["id"]))
+        with self.assertRaises(ValueError):
+            firestore_db.create_help_request(
+                session["id"], self.practice_id, "student-disabled", 1, 2
+            )
+        firestore_db.save_help_settings(self.practice_id, "teacher-1", True, "1반", 2, 3)
         request = firestore_db.create_help_request(
             session["id"], self.practice_id, "student-a", 1, 1
         )

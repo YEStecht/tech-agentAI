@@ -1,12 +1,14 @@
 """Cloud Firestore storage for practices and indexed file metadata."""
 
 from datetime import datetime, timezone
+import hashlib
 import uuid
 
 from firebase_admin import firestore
 
 import sqlite_database
 from firebase_client import get_firestore_client
+from ai_usage import AIUsageLimitError
 from stage_editor import StagePlanConflictError, cleaned_stages, validate_stages
 from safety_editor import (
     SafetyChecklistConflictError, cleaned_items, is_choice_checklist, validate_items,
@@ -19,7 +21,7 @@ from guidance_service import (
 )
 from help_request_service import (
     clean_stage, new_code, normalize_code, utc_now, validate_seat,
-    validate_settings, validate_student_session,
+    validate_settings, validate_student_session, session_expiry, session_is_current,
 )
 
 PRACTICES = "practices"
@@ -38,6 +40,11 @@ HELP_REQUESTS = "teacher_help_requests"
 HELP_LOCKS = "teacher_help_request_locks"
 HELP_STUDENT_STATES = "teacher_help_student_states"
 HELP_CODES = "teacher_help_codes"
+AI_USAGE = "student_ai_usage"
+AI_REQUESTS = "student_ai_requests"
+AI_SERVICE = "student_ai_service"
+AI_SERVICE_DOCUMENT = "global"
+JOIN_ATTEMPTS = "student_join_attempts"
 __all__ = [
     "get_connection", "init_db", "create_practice", "list_practices", "get_practice",
     "update_practice", "set_vector_store", "list_practice_files", "delete_practice",
@@ -58,6 +65,9 @@ __all__ = [
     "get_active_help_session", "join_help_session", "list_pending_help_requests",
     "create_help_request", "get_student_help_request", "cancel_help_request",
     "complete_help_request", "get_help_session", "has_active_help_session",
+    "reserve_ai_request", "join_class_session", "validate_student_ai_access",
+    "get_ai_service_status", "set_ai_service_enabled", "count_active_class_sessions",
+    "is_help_request_enabled",
 ]
 
 
@@ -96,6 +106,91 @@ def _run_transaction(client, operation):
         return operation(active_transaction)
 
     return execute(transaction)
+
+
+def reserve_ai_request(session_id, request_id, reserved_at, day, limits,
+                       class_session_id=None, practice_id=None):
+    """Reserve global and per-session quota in one Firestore transaction."""
+    client = get_firestore_client()
+    session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    request_ref = client.collection(AI_REQUESTS).document(request_id)
+    session_ref = client.collection(AI_USAGE).document(f"session-{day}-{session_key}")
+    global_ref = client.collection(AI_USAGE).document(f"global-{day}")
+    service_ref = client.collection(AI_SERVICE).document(AI_SERVICE_DOCUMENT)
+    class_ref = client.collection(HELP_SESSIONS).document(str(class_session_id or "missing"))
+    practice_ref = client.collection(PRACTICES).document(str(practice_id or "missing"))
+    minute_start = reserved_at[:16]
+
+    def operation(transaction):
+        request = request_ref.get(transaction=transaction)
+        session = session_ref.get(transaction=transaction)
+        overall = global_ref.get(transaction=transaction)
+        service = service_ref.get(transaction=transaction)
+        class_session = class_ref.get(transaction=transaction)
+        practice = practice_ref.get(transaction=transaction)
+        service_values = service.to_dict() if service.exists else {"enabled": True}
+        class_values = class_session.to_dict() if class_session.exists else None
+        practice_values = practice.to_dict() if practice.exists else None
+        if service_values.get("enabled") is not True:
+            raise AIUsageLimitError("현재 학생 AI 서비스가 일시 중지되었습니다.")
+        if not session_is_current(class_values) \
+                or int(class_values.get("practice_id", -1)) != int(practice_id or -2) \
+                or not practice_values or not practice_values.get("is_published"):
+            raise AIUsageLimitError("수업이 종료되었거나 이 실습에 참여할 권한이 없습니다.")
+        if request.exists:
+            raise AIUsageLimitError("이미 처리 중이거나 완료된 요청입니다.")
+        session_values = session.to_dict() if session.exists else {}
+        overall_values = overall.to_dict() if overall.exists else {}
+        recent = [value for value in session_values.get("minute_requests", [])
+                  if str(value)[:16] == minute_start]
+        if len(recent) >= limits.per_minute:
+            raise AIUsageLimitError("요청이 너무 빠릅니다. 잠시 후 다시 시도해 주세요.")
+        if int(session_values.get("count", 0)) >= limits.per_session_day:
+            raise AIUsageLimitError("오늘 사용할 수 있는 AI 요청 횟수에 도달했습니다.")
+        if int(overall_values.get("count", 0)) >= limits.global_day:
+            raise AIUsageLimitError("오늘의 전체 AI 이용 한도에 도달했습니다.")
+        transaction.set(request_ref, {
+            "session_key": session_key, "day": day, "reserved_at": reserved_at,
+        })
+        transaction.set(session_ref, {
+            "day": day, "count": int(session_values.get("count", 0)) + 1,
+            "minute_requests": recent + [reserved_at],
+        })
+        transaction.set(global_ref, {
+            "day": day, "count": int(overall_values.get("count", 0)) + 1,
+        })
+        if not service.exists:
+            transaction.set(service_ref, {"enabled": True, "updated_at": reserved_at})
+        return True
+
+    return _run_transaction(client, operation)
+
+
+def get_ai_service_status(day=None):
+    client = get_firestore_client()
+    snapshot = client.collection(AI_SERVICE).document(AI_SERVICE_DOCUMENT).get()
+    enabled = snapshot.to_dict().get("enabled") is True if snapshot.exists else True
+    count = 0
+    if day:
+        usage = client.collection(AI_USAGE).document(f"global-{day}").get()
+        count = int(usage.to_dict().get("count", 0)) if usage.exists else 0
+    return {"enabled": enabled, "today_count": count}
+
+
+def set_ai_service_enabled(enabled, actor):
+    if not actor or actor.get("role") not in {"super_admin", "admin"}:
+        raise PermissionError("관리자만 학생 AI 서비스를 변경할 수 있습니다.")
+    get_firestore_client().collection(AI_SERVICE).document(AI_SERVICE_DOCUMENT).set({
+        "enabled": bool(enabled), "updated_at": utc_now(), "updated_by": actor["uid"],
+    }, merge=True)
+    return bool(enabled)
+
+
+def count_active_class_sessions():
+    snapshots = get_firestore_client().collection(HELP_SESSIONS).where(
+        "active", "==", True
+    ).stream()
+    return sum(1 for item in snapshots if session_is_current(item.to_dict()))
 
 
 def _existing_max_id(collection_ref, transaction=None):
@@ -338,15 +433,17 @@ def save_help_settings(practice_id, teacher_uid, enabled, class_label, group_cou
             raise ValueError("등록된 실습을 찾을 수 없습니다.")
         current = settings_ref.get(transaction=transaction)
         active_id = current.to_dict().get("active_session_id") if current.exists else None
-        if not enabled and active_id:
-            _end_help_session_transaction(client, transaction, active_id, now)
-            active_id = None
         transaction.set(settings_ref, {
             "practice_id": int(practice_id), "teacher_uid": teacher_uid,
             "enabled": bool(enabled), "class_label": label,
             "group_count": groups, "max_seats": seats, "active_session_id": active_id,
             "updated_at": now,
         })
+        if active_id:
+            transaction.set(
+                client.collection(HELP_SESSIONS).document(str(active_id)),
+                {"help_enabled": bool(enabled)}, merge=True,
+            )
     _run_transaction(client, operation)
     return get_help_settings(practice_id, teacher_uid)
 
@@ -399,8 +496,8 @@ def start_help_session(practice_id, teacher_uid, teacher_email, school_id):
         settings = settings_ref.get(transaction=transaction)
         if not practice.exists or not practice.to_dict().get("is_published"):
             raise ValueError("공개된 실습에서만 수업을 시작할 수 있습니다.")
-        if not settings.exists or not settings.to_dict().get("enabled"):
-            raise ValueError("도움 요청 기능을 먼저 활성화해 주세요.")
+        if not settings.exists:
+            raise ValueError("수업 설정을 먼저 저장해 주세요.")
         values = settings.to_dict()
         if code_ref.get(transaction=transaction).exists:
             raise RuntimeError("수업 코드가 중복되었습니다. 다시 시도해 주세요.")
@@ -411,8 +508,9 @@ def start_help_session(practice_id, teacher_uid, teacher_email, school_id):
             "teacher_uid": teacher_uid, "teacher_email": teacher_email,
             "class_label": values["class_label"], "join_code": code,
             "group_count": int(values["group_count"]), "max_seats": int(values["max_seats"]),
+            "help_enabled": bool(values.get("enabled")),
             "active": True, "active_practice": f"{practice_id}:active",
-            "started_at": now, "ended_at": None,
+            "started_at": now, "expires_at": session_expiry(now), "ended_at": None,
         }
         transaction.set(client.collection(HELP_SESSIONS).document(session_id), session)
         transaction.set(code_ref, {"session_id": session_id})
@@ -431,18 +529,18 @@ def get_active_help_session(practice_id, teacher_uid=None):
         snapshots = get_firestore_client().collection(HELP_SESSIONS).where(
             "active_practice", "==", f"{practice_id}:active"
         ).stream()
-        return next((item.to_dict() for item in snapshots), None)
+        return next((item.to_dict() for item in snapshots
+                     if session_is_current(item.to_dict())), None)
     settings = get_help_settings(practice_id, teacher_uid)
     session = get_help_session(settings.get("active_session_id")) if settings.get("active_session_id") else None
-    return session if session and session.get("active") else None
+    return session if session_is_current(session) else None
 
 
 def has_active_help_session(practice_id):
     session = get_active_help_session(practice_id)
     practice = get_practice(practice_id)
     return bool(
-        session and practice and practice.get("is_published")
-        and get_help_settings(practice_id, session["teacher_uid"]).get("enabled")
+        session_is_current(session) and practice and practice.get("is_published")
     )
 
 
@@ -466,21 +564,72 @@ def end_help_session(session_id):
 
 
 def join_help_session(practice_id, join_code):
+    session = join_class_session(join_code)
+    return session if session and int(session["practice_id"]) == int(practice_id) else None
+
+
+def join_class_session(join_code):
     code = normalize_code(join_code)
     if len(code) != 6:
         return None
     client = get_firestore_client()
-    code_snapshot = client.collection(HELP_CODES).document(code).get()
-    if not code_snapshot.exists:
-        return None
-    session = get_help_session(code_snapshot.to_dict().get("session_id"))
+    minute = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    global_ref = client.collection(JOIN_ATTEMPTS).document(f"global-{minute}")
+    candidate_ref = client.collection(JOIN_ATTEMPTS).document(
+        f"candidate-{minute}-{hashlib.sha256(code.encode()).hexdigest()}"
+    )
+    code_ref = client.collection(HELP_CODES).document(code)
+
+    def operation(transaction):
+        code_snapshot = code_ref.get(transaction=transaction)
+        global_snapshot = global_ref.get(transaction=transaction)
+        candidate_snapshot = candidate_ref.get(transaction=transaction)
+        session = None
+        practice_snapshot = None
+        if code_snapshot.exists:
+            session_snapshot = client.collection(HELP_SESSIONS).document(
+                str(code_snapshot.to_dict().get("session_id"))
+            ).get(transaction=transaction)
+            session = session_snapshot.to_dict() if session_snapshot.exists else None
+            if session:
+                practice_snapshot = client.collection(PRACTICES).document(
+                    str(session.get("practice_id"))
+                ).get(transaction=transaction)
+        global_count = int(global_snapshot.to_dict().get("count", 0)) \
+            if global_snapshot.exists else 0
+        candidate_count = int(candidate_snapshot.to_dict().get("count", 0)) \
+            if candidate_snapshot.exists else 0
+        if global_count >= 120 or (not code_snapshot.exists and candidate_count >= 5):
+            return None
+        transaction.set(global_ref, {"count": global_count + 1}, merge=True)
+        if not code_snapshot.exists:
+            transaction.set(candidate_ref, {"count": candidate_count + 1}, merge=True)
+            return None
+        if not session_is_current(session) or not practice_snapshot \
+                or not practice_snapshot.exists \
+                or not practice_snapshot.to_dict().get("is_published"):
+            return None
+        return session
+
+    return _run_transaction(client, operation)
+
+
+def validate_student_ai_access(class_session_id, practice_id):
+    session = get_help_session(class_session_id)
     practice = get_practice(practice_id)
-    settings = get_help_settings(practice_id, session.get("teacher_uid") if session else "")
-    if not session or int(session.get("practice_id", -1)) != int(practice_id) \
-            or not session.get("active") or not practice or not practice.get("is_published") \
-            or not settings.get("enabled"):
-        return None
-    return session
+    return bool(session_is_current(session)
+                and int(session.get("practice_id", -1)) == int(practice_id)
+                and practice and practice.get("is_published"))
+
+
+def is_help_request_enabled(session_id):
+    session = get_help_session(session_id)
+    if not session_is_current(session):
+        return False
+    settings_enabled = bool(get_help_settings(
+        session["practice_id"], session["teacher_uid"]
+    ).get("enabled"))
+    return settings_enabled and bool(session.get("help_enabled", settings_enabled))
 
 
 def create_help_request(session_id, practice_id, student_session_id, group_number, seat_number,
@@ -497,9 +646,11 @@ def create_help_request(session_id, practice_id, student_session_id, group_numbe
             client, practice_id, session_snapshot.to_dict().get("teacher_uid") if session_snapshot.exists else ""
         ).get(transaction=transaction)
         practice = client.collection(PRACTICES).document(str(practice_id)).get(transaction=transaction)
-        if not session_snapshot.exists or int(session_snapshot.to_dict().get("practice_id", -1)) != int(practice_id) \
-                or not session_snapshot.to_dict().get("active") or not settings.exists \
-                or not settings.to_dict().get("enabled") or not practice.exists \
+        session_values = session_snapshot.to_dict() if session_snapshot.exists else {}
+        settings_enabled = bool(settings.to_dict().get("enabled")) if settings.exists else False
+        if not session_snapshot.exists or int(session_values.get("practice_id", -1)) != int(practice_id) \
+                or not session_values.get("active") or not settings_enabled \
+                or not session_values.get("help_enabled", settings_enabled) or not practice.exists \
                 or not practice.to_dict().get("is_published"):
             raise ValueError("수업이 종료되었거나 도움 요청을 받을 수 없습니다.")
         session = session_snapshot.to_dict()

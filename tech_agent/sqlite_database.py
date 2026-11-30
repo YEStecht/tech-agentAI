@@ -4,8 +4,12 @@ import os
 import sqlite3
 import json
 import uuid
+import hashlib
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
+
+from ai_usage import AIUsageLimitError
 
 from stage_editor import StagePlanConflictError, cleaned_stages, validate_stages
 from safety_editor import (
@@ -19,7 +23,7 @@ from guidance_service import (
 )
 from help_request_service import (
     clean_stage, new_code, normalize_code, utc_now, validate_seat,
-    validate_settings, validate_student_session,
+    validate_settings, validate_student_session, session_expiry, session_is_current,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -44,6 +48,9 @@ __all__ = [
     "get_active_help_session", "join_help_session", "list_pending_help_requests",
     "create_help_request", "get_student_help_request", "cancel_help_request",
     "complete_help_request", "get_help_session", "has_active_help_session",
+    "reserve_ai_request", "join_class_session", "validate_student_ai_access",
+    "get_ai_service_status", "set_ai_service_enabled", "count_active_class_sessions",
+    "is_help_request_enabled",
 ]
 
 
@@ -79,6 +86,59 @@ def get_next_id_floor(table_name):
             ).fetchone()
             sequence = row[0] if row else 0
     return max(maximum, sequence) + 1
+
+
+def reserve_ai_request(session_id, request_id, reserved_at, day, limits,
+                       class_session_id=None, practice_id=None):
+    """Atomically reserve one paid call; duplicate request IDs are rejected."""
+    minute_start = reserved_at[:16]
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        service = conn.execute(
+            "SELECT enabled FROM student_ai_service WHERE id = 1"
+        ).fetchone()
+        class_session = conn.execute(
+            "SELECT * FROM help_class_sessions WHERE id = ?", (class_session_id,)
+        ).fetchone()
+        practice = conn.execute(
+            "SELECT * FROM practices WHERE id = ?", (practice_id,)
+        ).fetchone()
+        if service and not service["enabled"]:
+            raise AIUsageLimitError("현재 학생 AI 서비스가 일시 중지되었습니다.")
+        if not session_is_current(dict(class_session) if class_session else None) \
+                or int(class_session["practice_id"]) != int(practice_id or -1) \
+                or not practice or not practice["is_published"]:
+            raise AIUsageLimitError("수업이 종료되었거나 이 실습에 참여할 권한이 없습니다.")
+        if conn.execute(
+            "SELECT 1 FROM student_ai_requests WHERE request_id = ?", (request_id,)
+        ).fetchone():
+            raise AIUsageLimitError("이미 처리 중이거나 완료된 요청입니다.")
+        minute_count = conn.execute(
+            "SELECT COUNT(*) FROM student_ai_requests "
+            "WHERE session_id = ? AND substr(reserved_at, 1, 16) = ?",
+            (session_id, minute_start),
+        ).fetchone()[0]
+        daily_count = conn.execute(
+            "SELECT COUNT(*) FROM student_ai_requests WHERE session_id = ? AND day = ?",
+            (session_id, day),
+        ).fetchone()[0]
+        global_count = conn.execute(
+            "SELECT COUNT(*) FROM student_ai_requests WHERE day = ?", (day,)
+        ).fetchone()[0]
+        if minute_count >= limits.per_minute:
+            raise AIUsageLimitError("요청이 너무 빠릅니다. 잠시 후 다시 시도해 주세요.")
+        if daily_count >= limits.per_session_day:
+            raise AIUsageLimitError("오늘 사용할 수 있는 AI 요청 횟수에 도달했습니다.")
+        if global_count >= limits.global_day:
+            raise AIUsageLimitError("오늘의 전체 AI 이용 한도에 도달했습니다.")
+        conn.execute(
+            "INSERT INTO student_ai_requests VALUES (?, ?, ?, ?)",
+            (request_id, session_id, day, reserved_at),
+        )
+        if not service:
+            conn.execute("INSERT INTO student_ai_service (id, enabled, updated_at) VALUES (1, 1, ?)",
+                         (reserved_at,))
+    return True
 
 
 def init_db():
@@ -275,6 +335,32 @@ def init_db():
                      "(class_session_id, student_session_id) WHERE status = 'waiting'")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS help_waiting_seat ON teacher_help_requests "
                      "(class_session_id, group_number, seat_number) WHERE status = 'waiting'")
+        session_columns = {row[1] for row in conn.execute("PRAGMA table_info(help_class_sessions)")}
+        if "expires_at" not in session_columns:
+            conn.execute("ALTER TABLE help_class_sessions ADD COLUMN expires_at TEXT")
+        if "help_enabled" not in session_columns:
+            conn.execute("ALTER TABLE help_class_sessions ADD COLUMN help_enabled INTEGER")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS student_ai_requests (
+                request_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                reserved_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS student_ai_session_day "
+                     "ON student_ai_requests(session_id, day)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS student_ai_service (
+                id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL,
+                updated_at TEXT NOT NULL, updated_by TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS student_join_attempts (
+                key TEXT PRIMARY KEY, count INTEGER NOT NULL
+            )
+        """)
 
 
 def create_practice(title, description="", school_id=None):
@@ -437,8 +523,11 @@ def save_help_settings(practice_id, teacher_uid, enabled, class_label, group_cou
             "updated_at=excluded.updated_at",
             (practice_id, teacher_uid, int(bool(enabled)), label, groups, seats, now),
         )
-        if not enabled:
-            _end_help_sessions(conn, practice_id, now, teacher_uid)
+        conn.execute(
+            "UPDATE help_class_sessions SET help_enabled=? "
+            "WHERE practice_id=? AND teacher_uid=? AND active=1",
+            (int(bool(enabled)), practice_id, teacher_uid),
+        )
     return get_help_settings(practice_id, teacher_uid)
 
 
@@ -464,8 +553,8 @@ def _end_help_sessions(conn, practice_id, now, teacher_uid=None):
 
 def start_help_session(practice_id, teacher_uid, teacher_email, school_id):
     settings = get_help_settings(practice_id, teacher_uid)
-    if not settings.get("enabled"):
-        raise ValueError("도움 요청 기능을 먼저 활성화해 주세요.")
+    if not settings.get("class_label"):
+        raise ValueError("수업 설정을 먼저 저장해 주세요.")
     now = utc_now()
     session_id = uuid.uuid4().hex
     with closing(get_connection()) as conn, conn:
@@ -482,9 +571,11 @@ def start_help_session(practice_id, teacher_uid, teacher_email, school_id):
         conn.execute(
             "INSERT INTO help_class_sessions "
             "(id, practice_id, school_id, teacher_uid, teacher_email, class_label, join_code, "
-            "group_count, max_seats, active, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            "group_count, max_seats, active, started_at, expires_at, help_enabled) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
             (session_id, practice_id, school_id, teacher_uid, teacher_email,
-             settings["class_label"], code, settings["group_count"], settings["max_seats"], now),
+             settings["class_label"], code, settings["group_count"], settings["max_seats"],
+             now, session_expiry(now), int(bool(settings.get("enabled")))),
         )
     return get_help_session(session_id)
 
@@ -492,7 +583,8 @@ def start_help_session(practice_id, teacher_uid, teacher_email, school_id):
 def get_help_session(session_id):
     with closing(get_connection()) as conn:
         row = conn.execute("SELECT * FROM help_class_sessions WHERE id = ?", (session_id,)).fetchone()
-    return dict(row) if row else None
+    value = dict(row) if row else None
+    return value if session_is_current(value) else None
 
 
 def get_active_help_session(practice_id, teacher_uid=None):
@@ -503,18 +595,18 @@ def get_active_help_session(practice_id, teacher_uid=None):
             "SELECT * FROM help_class_sessions WHERE practice_id = ? AND active = 1" + teacher_clause +
             " ORDER BY started_at DESC LIMIT 1", params,
         ).fetchone()
-    return dict(row) if row else None
+    value = dict(row) if row else None
+    return value if session_is_current(value) else None
 
 
 def has_active_help_session(practice_id):
     with closing(get_connection()) as conn:
         row = conn.execute(
             "SELECT 1 FROM help_class_sessions s JOIN practices p ON p.id=s.practice_id "
-            "JOIN practice_help_settings h ON h.practice_id=s.practice_id AND h.teacher_uid=s.teacher_uid "
-            "WHERE s.practice_id=? AND s.active=1 AND p.is_published=1 AND h.enabled=1 LIMIT 1",
+            "WHERE s.practice_id=? AND s.active=1 AND p.is_published=1 LIMIT 1",
             (int(practice_id),),
         ).fetchone()
-    return row is not None
+    return bool(row and get_active_help_session(practice_id))
 
 
 def end_help_session(session_id):
@@ -531,17 +623,91 @@ def end_help_session(session_id):
 
 
 def join_help_session(practice_id, join_code):
+    session = join_class_session(join_code)
+    return session if session and int(session["practice_id"]) == int(practice_id) else None
+
+
+def join_class_session(join_code):
     code = normalize_code(join_code)
     if len(code) != 6:
         return None
-    with closing(get_connection()) as conn:
-        row = conn.execute(
-            "SELECT s.* FROM help_class_sessions s JOIN practices p ON p.id = s.practice_id "
-            "JOIN practice_help_settings h ON h.practice_id = s.practice_id AND h.teacher_uid=s.teacher_uid "
-            "WHERE s.practice_id = ? AND s.join_code = ? AND s.active = 1 "
-            "AND p.is_published = 1 AND h.enabled = 1", (int(practice_id), code),
+    minute = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    global_key = f"global-{minute}"
+    candidate_key = f"candidate-{minute}-{hashlib.sha256(code.encode()).hexdigest()}"
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        global_count = conn.execute(
+            "SELECT count FROM student_join_attempts WHERE key=?", (global_key,)
         ).fetchone()
-    return dict(row) if row else None
+        candidate_count = conn.execute(
+            "SELECT count FROM student_join_attempts WHERE key=?", (candidate_key,)
+        ).fetchone()
+        if (global_count and global_count[0] >= 120) or (candidate_count and candidate_count[0] >= 5):
+            return None
+        conn.execute(
+            "INSERT INTO student_join_attempts VALUES (?, 1) "
+            "ON CONFLICT(key) DO UPDATE SET count=count+1", (global_key,),
+        )
+        row = conn.execute(
+            "SELECT s.* FROM help_class_sessions s JOIN practices p ON p.id=s.practice_id "
+            "WHERE s.join_code=? AND s.active=1 AND p.is_published=1", (code,),
+        ).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO student_join_attempts VALUES (?, 1) "
+                "ON CONFLICT(key) DO UPDATE SET count=count+1", (candidate_key,),
+            )
+            return None
+        session = dict(row)
+        return session if session_is_current(session) else None
+
+
+def validate_student_ai_access(class_session_id, practice_id):
+    session = get_help_session(class_session_id)
+    with closing(get_connection()) as conn:
+        practice = conn.execute("SELECT * FROM practices WHERE id=?", (practice_id,)).fetchone()
+    return bool(session_is_current(session)
+                and int(session.get("practice_id", -1)) == int(practice_id)
+                and practice and practice["is_published"])
+
+
+def is_help_request_enabled(session_id):
+    session = get_help_session(session_id)
+    if not session:
+        return False
+    settings_enabled = bool(get_help_settings(
+        session["practice_id"], session["teacher_uid"]
+    ).get("enabled"))
+    stored = session.get("help_enabled")
+    return settings_enabled and bool(settings_enabled if stored is None else stored)
+
+
+def get_ai_service_status(day=None):
+    with closing(get_connection()) as conn:
+        service = conn.execute("SELECT enabled FROM student_ai_service WHERE id=1").fetchone()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM student_ai_requests WHERE day=?", (day,)
+        ).fetchone()[0] if day else 0
+    return {"enabled": bool(service[0]) if service else True, "today_count": int(count)}
+
+
+def set_ai_service_enabled(enabled, actor):
+    if not actor or actor.get("role") not in {"super_admin", "admin"}:
+        raise PermissionError("관리자만 학생 AI 서비스를 변경할 수 있습니다.")
+    with closing(get_connection()) as conn, conn:
+        conn.execute(
+            "INSERT INTO student_ai_service (id, enabled, updated_at, updated_by) VALUES (1, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, "
+            "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+            (int(bool(enabled)), utc_now(), actor["uid"]),
+        )
+    return bool(enabled)
+
+
+def count_active_class_sessions():
+    with closing(get_connection()) as conn:
+        rows = conn.execute("SELECT * FROM help_class_sessions WHERE active=1").fetchall()
+    return sum(1 for row in rows if session_is_current(dict(row)))
 
 
 def create_help_request(session_id, practice_id, student_session_id, group_number, seat_number,
@@ -557,6 +723,8 @@ def create_help_request(session_id, practice_id, student_session_id, group_numbe
             (session_id, int(practice_id)),
         ).fetchone()
         if not session:
+            raise ValueError("수업이 종료되었거나 도움 요청을 받을 수 없습니다.")
+        if session["help_enabled"] is not None and not session["help_enabled"]:
             raise ValueError("수업이 종료되었거나 도움 요청을 받을 수 없습니다.")
         group, seat = validate_seat(dict(session), group_number, seat_number)
         stage = clean_stage(stage)
