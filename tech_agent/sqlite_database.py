@@ -665,14 +665,20 @@ def join_class_session(join_code):
 def validate_student_ai_access(class_session_id, practice_id):
     session = get_help_session(class_session_id)
     with closing(get_connection()) as conn:
-        practice = conn.execute("SELECT * FROM practices WHERE id=?", (practice_id,)).fetchone()
-    return bool(session_is_current(session)
-                and int(session.get("practice_id", -1)) == int(practice_id)
-                and practice and practice["is_published"])
+        practice = conn.execute(
+            "SELECT p.*, sp.version AS stage_version, sc.version AS safety_version FROM practices p "
+            "LEFT JOIN practice_stage_plans sp ON sp.practice_id = p.id "
+            "LEFT JOIN practice_safety_checklists sc ON sc.practice_id = p.id WHERE p.id=?",
+            (practice_id,),
+        ).fetchone()
+    if not (session_is_current(session) and int(session.get("practice_id", -1)) == int(practice_id)
+            and practice and practice["is_published"]):
+        return False
+    return {"valid": True, "config_version": (practice["stage_version"], practice["safety_version"])}
 
 
-def is_help_request_enabled(session_id):
-    session = get_help_session(session_id)
+def is_help_request_enabled(session_id, session=None):
+    session = session or get_help_session(session_id)
     if not session:
         return False
     settings_enabled = bool(get_help_settings(

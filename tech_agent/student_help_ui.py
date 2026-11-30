@@ -27,10 +27,16 @@ def _validate_position(group, seat, session):
 
 
 def render_student_help(class_session, student_session_id, stage):
-    if not class_session or not is_help_request_enabled(class_session["id"]):
+    if not class_session:
         return
     session = get_help_session(class_session["id"])
     if not session or not session.get("active"):
+        return
+    try:
+        enabled = is_help_request_enabled(class_session["id"], session)
+    except TypeError:  # Compatibility with older database adapters.
+        enabled = is_help_request_enabled(class_session["id"])
+    if not enabled:
         return
     position_key = f"help_position_{session['id']}"
     edit_key = f"help_edit_{session['id']}"

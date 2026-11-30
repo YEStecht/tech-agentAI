@@ -45,16 +45,16 @@ def _call(name, *args, **kwargs):
     return getattr(_database, name)(*args, **kwargs)
 
 
-def _can_access(practice):
-    actor = _require_actor()
+def _can_access(practice, actor=None):
+    actor = actor or _require_actor()
     return actor["role"] == "super_admin" or (
         practice and practice.get("school_id") == actor.get("school_id")
     )
 
 
-def _require_practice(practice_id):
+def _require_practice(practice_id, actor=None):
     practice = _database.get_practice(practice_id)
-    if not _can_access(practice):
+    if not _can_access(practice, actor):
         raise AuthenticationError("이 학교의 실습 자료에 접근할 권한이 없습니다.")
     return practice
 
@@ -68,8 +68,8 @@ def create_practice(title, description=""):
 
 
 def list_practices():
-    _require_actor()
-    return [item for item in _database.list_practices() if _can_access(item)]
+    actor = _require_actor()
+    return [item for item in _database.list_practices() if _can_access(item, actor)]
 
 
 def get_practice(practice_id):
@@ -131,19 +131,19 @@ def save_material_pages(file_id, pages, source_filename):
 
 def save_question_review(practice_id, *args, **kwargs):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.save_question_review(practice_id, *args, actor=actor, **kwargs)
 
 
 def delete_question_review(practice_id, *args, **kwargs):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.delete_question_review(practice_id, *args, actor=actor, **kwargs)
 
 
 def save_guidance_instruction(practice_id, *args, **kwargs):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.save_guidance_instruction(practice_id, *args, actor=actor, **kwargs)
 
 
@@ -154,13 +154,13 @@ def delete_guidance_instruction(practice_id, *args, **kwargs):
 
 def get_help_settings(practice_id):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.get_help_settings(practice_id, actor["uid"])
 
 
 def save_help_settings(practice_id, enabled, class_label, group_count, max_seats):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.save_help_settings(
         practice_id, actor["uid"], enabled, class_label, group_count, max_seats
     )
@@ -168,7 +168,7 @@ def save_help_settings(practice_id, enabled, class_label, group_count, max_seats
 
 def start_help_session(practice_id):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.start_help_session(
         practice_id, actor["uid"], actor["email"], actor.get("school_id")
     )
@@ -176,7 +176,7 @@ def start_help_session(practice_id):
 
 def get_active_help_session(practice_id):
     actor = _require_actor()
-    _require_practice(practice_id)
+    _require_practice(practice_id, actor)
     return _database.get_active_help_session(practice_id, actor["uid"])
 
 
@@ -185,7 +185,7 @@ def _require_help_session(session_id):
     session = _database.get_help_session(session_id)
     if not session:
         raise ValueError("수업 세션을 찾을 수 없습니다.")
-    _require_practice(session["practice_id"])
+    _require_practice(session["practice_id"], actor)
     if actor.get("role") != "super_admin" and session.get("teacher_uid") != actor["uid"]:
         raise AuthenticationError("다른 교사의 수업을 관리할 권한이 없습니다.")
     return session

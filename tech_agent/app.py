@@ -95,6 +95,7 @@ def reset_conversation(practice_id, reset_learning_session=False):
     if reset_learning_session or "learning_session_id" not in st.session_state:
         st.session_state.learning_session_id = f"learning-{practice_id}-{uuid.uuid4().hex}"
         st.session_state.learning_started_at = datetime.now(timezone.utc).isoformat()
+        st.session_state.pop("learning_session_created", None)
 
 
 def reset_safety_check(practice_id):
@@ -124,6 +125,9 @@ def leave_practice():
         "safety_option_orders",
         "learning_started_at",
         "learning_session_id",
+        "learning_session_created",
+        "student_practice_data",
+        "student_practice_config_version",
         "class_session",
     ):
         st.session_state.pop(key, None)
@@ -146,6 +150,11 @@ if class_session:
     if not valid_class:
         leave_practice()
         class_session = None
+    elif isinstance(valid_class, dict):
+        config_version = valid_class.get("config_version")
+        if st.session_state.get("student_practice_config_version") != config_version:
+            st.session_state.pop("student_practice_data", None)
+            st.session_state.student_practice_config_version = config_version
 
 if not class_session:
     st.caption("선생님이 안내한 6자리 수업 참여 코드를 입력해 주세요.")
@@ -183,8 +192,15 @@ if "safety_agent_session" not in st.session_state:
     reset_safety_check(int(class_session["practice_id"]))
 
 practice_id = st.session_state.selected_practice_id
+cached_student_data = st.session_state.get("student_practice_data")
 try:
-    student_data = get_student_practice_data(practice_id)
+    student_data = (
+        cached_student_data if cached_student_data
+        and cached_student_data.get("practice", {}).get("id") == practice_id
+        else get_student_practice_data(practice_id)
+    )
+    if student_data:
+        st.session_state.student_practice_data = student_data
 except Exception:
     logger.exception("학생용 실습 데이터 조회 실패")
     student_data = None
@@ -205,15 +221,20 @@ st.session_state.setdefault("learning_started_at", datetime.now(timezone.utc).is
 
 def record_stat(operation, *args, **kwargs):
     try:
-        operation(*args, **kwargs)
+        return operation(*args, **kwargs)
     except Exception:
         logger.exception("익명 학습 통계 기록 실패")
+        return None
 
 
-record_stat(
-    create_learning_session, practice_id, st.session_state.learning_session_id,
-    st.session_state.learning_started_at,
-)
+if not st.session_state.get("learning_session_created"):
+    created = record_stat(
+        create_learning_session, practice_id, st.session_state.learning_session_id,
+        st.session_state.learning_started_at,
+    )
+    # A duplicate insert is still a completed initialization; errors retry on the next rerun.
+    if created is not None:
+        st.session_state.learning_session_created = True
 st.subheader(f"📘 {practice['title']}")
 st.caption("안전 점검 · 제작 질문 · AI 자가 진단")
 
@@ -470,15 +491,19 @@ except Exception:
 st.subheader("💬 AI에게 물어보기")
 
 
+material_pages = {}
+
+
 def show_material_references(references):
     if not references:
         return
     available = []
     for reference in references:
+        page_key = (reference["file_id"], reference["page_number"])
         try:
-            page = get_student_material_page(
-                practice_id, reference["file_id"], reference["page_number"]
-            )
+            if page_key not in material_pages:
+                material_pages[page_key] = get_student_material_page(practice_id, *page_key)
+            page = material_pages[page_key]
         except Exception:
             logger.exception("관련 실습 자료 이미지 조회 실패")
             continue

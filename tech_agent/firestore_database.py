@@ -1,6 +1,6 @@
 """Cloud Firestore storage for practices and indexed file metadata."""
 
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 import hashlib
 import uuid
 
@@ -14,7 +14,7 @@ from safety_editor import (
     SafetyChecklistConflictError, cleaned_items, is_choice_checklist, validate_items,
 )
 from publication import publication_requirements, require_publishable
-from statistics_service import in_kst_period, is_safe_question_answer_record
+from statistics_service import KST, in_kst_period, is_safe_question_answer_record
 from guidance_service import (
     GuidanceConflictError, ReviewConflictError, normalized_review_status,
     safe_teacher_text, select_guidance, select_improvement_cases, validate_scope,
@@ -91,6 +91,7 @@ def _record(snapshot):
     value = snapshot.to_dict()
     value["id"] = int(value.get("id", snapshot.id))
     value["created_at"] = _created_at(value.get("created_at"))
+    value["config_version"] = _created_at(value.get("updated_at"))
     if "is_published" in value:
         value["is_published"] = int(bool(value["is_published"]))
     value.pop("updated_at", None)
@@ -617,13 +618,14 @@ def join_class_session(join_code):
 def validate_student_ai_access(class_session_id, practice_id):
     session = get_help_session(class_session_id)
     practice = get_practice(practice_id)
-    return bool(session_is_current(session)
-                and int(session.get("practice_id", -1)) == int(practice_id)
-                and practice and practice.get("is_published"))
+    if not (session_is_current(session) and int(session.get("practice_id", -1)) == int(practice_id)
+            and practice and practice.get("is_published")):
+        return False
+    return {"valid": True, "config_version": practice.get("config_version")}
 
 
-def is_help_request_enabled(session_id):
-    session = get_help_session(session_id)
+def is_help_request_enabled(session_id, session=None):
+    session = session or get_help_session(session_id)
     if not session_is_current(session):
         return False
     settings_enabled = bool(get_help_settings(
@@ -796,6 +798,9 @@ def save_stage_plan(practice_id, stages, expected_version=None):
                 "updated_at": firestore.SERVER_TIMESTAMP,
             },
         )
+        transaction.set(client.collection(PRACTICES).document(str(practice_id)), {
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
         return version
 
     return _run_transaction(client, operation)
@@ -892,9 +897,18 @@ def record_learning_question(event):
 
 def get_learning_statistics(practice_id, start_date, end_date):
     def matching(collection, timestamp):
-        snapshots = get_firestore_client().collection(collection).where(
+        query = get_firestore_client().collection(collection).where(
             "practice_id", "==", int(practice_id)
-        ).stream()
+        )
+        start_day = datetime.fromisoformat(str(start_date)).date()
+        end_day = datetime.fromisoformat(str(end_date)).date()
+        start = datetime.combine(start_day, time.min, KST).astimezone(timezone.utc).isoformat()
+        end = datetime.combine(end_day, time.max, KST).astimezone(timezone.utc).isoformat()
+        try:
+            snapshots = list(query.where(timestamp, ">=", start).where(timestamp, "<=", end).stream())
+        except Exception:
+            # Older/emulated backends without composite indexes retain exact filtering below.
+            snapshots = query.stream()
         return [
             item.to_dict() for item in snapshots
             if in_kst_period(item.to_dict().get(timestamp), start_date, end_date)
@@ -928,21 +942,37 @@ def record_question_answer(record):
 
 def get_question_answers(practice_id, start_date, end_date):
     client = get_firestore_client()
-    snapshots = get_firestore_client().collection(QUESTION_ANSWERS).where(
+    query = client.collection(QUESTION_ANSWERS).where(
         "practice_id", "==", int(practice_id)
-    ).stream()
+    )
+    start_day = datetime.fromisoformat(str(start_date)).date()
+    end_day = datetime.fromisoformat(str(end_date)).date()
+    start = datetime.combine(start_day, time.min, KST).astimezone(timezone.utc).isoformat()
+    end = datetime.combine(end_day, time.max, KST).astimezone(timezone.utc).isoformat()
+    try:
+        snapshots = list(query.where("occurred_at", ">=", start).where("occurred_at", "<=", end).stream())
+    except Exception:
+        snapshots = list(query.stream())
+    review_refs = [client.collection(QUESTION_REVIEWS).document(snapshot.id) for snapshot in snapshots]
+    try:
+        review_snapshots = client.get_all(review_refs)
+    except (AttributeError, TypeError):
+        review_snapshots = [reference.get() for reference in review_refs]
+    reviews = {snapshot.id: snapshot.to_dict() for snapshot in review_snapshots if snapshot.exists}
+    guidance_ids = {review.get("guidance_id") for review in reviews.values() if review.get("guidance_id")}
+    guidance_refs = [client.collection(GUIDANCE_INSTRUCTIONS).document(item) for item in guidance_ids]
+    try:
+        guidance_snapshots = client.get_all(guidance_refs)
+    except (AttributeError, TypeError):
+        guidance_snapshots = [reference.get() for reference in guidance_refs]
+    guidance_by_id = {snapshot.id: snapshot.to_dict() for snapshot in guidance_snapshots if snapshot.exists}
     result = []
     for snapshot in snapshots:
         item = snapshot.to_dict()
         if not in_kst_period(item.get("occurred_at"), start_date, end_date):
             continue
-        review_snapshot = client.collection(QUESTION_REVIEWS).document(item["event_id"]).get()
-        review = review_snapshot.to_dict() if review_snapshot.exists else {}
-        guidance_snapshot = (
-            client.collection(GUIDANCE_INSTRUCTIONS).document(review["guidance_id"]).get()
-            if review.get("guidance_id") else None
-        )
-        guidance = guidance_snapshot.to_dict() if guidance_snapshot and guidance_snapshot.exists else {}
+        review = reviews.get(item["event_id"], {})
+        guidance = guidance_by_id.get(review.get("guidance_id"), {})
         item.update({
             "teacher_comment": review.get("comment", ""),
             "apply_to_ai": bool(review.get("apply_to_ai")),
@@ -1048,9 +1078,19 @@ def delete_question_review(practice_id, event_id, actor, expected_version):
 
 
 def list_guidance_instructions(practice_id):
-    snapshots = get_firestore_client().collection(GUIDANCE_INSTRUCTIONS).where(
+    client = get_firestore_client()
+    snapshots = list(client.collection(GUIDANCE_INSTRUCTIONS).where(
         "practice_id", "==", int(practice_id)
-    ).stream()
+    ).stream())
+    source_refs = [
+        client.collection(QUESTION_ANSWERS).document(snapshot.to_dict()["source_event_id"])
+        for snapshot in snapshots if snapshot.to_dict().get("source_event_id")
+    ]
+    try:
+        source_snapshots = client.get_all(source_refs)
+    except (AttributeError, TypeError):
+        source_snapshots = [reference.get() for reference in source_refs]
+    sources = {snapshot.id: snapshot.to_dict() for snapshot in source_snapshots if snapshot.exists}
     result = []
     for snapshot in snapshots:
         item = snapshot.to_dict()
@@ -1059,10 +1099,7 @@ def list_guidance_instructions(practice_id):
         item["created_at"] = _created_at(item.get("created_at"))
         item["updated_at"] = _created_at(item.get("updated_at"))
         if item.get("source_event_id"):
-            source = get_firestore_client().collection(QUESTION_ANSWERS).document(
-                item["source_event_id"]
-            ).get()
-            source_value = source.to_dict() if source.exists else {}
+            source_value = sources.get(item["source_event_id"], {})
             item["student_question"] = source_value.get("student_question", "")
             item["ai_answer"] = source_value.get("ai_answer", "")
             item["keywords"] = source_value.get("keywords", [])
@@ -1169,6 +1206,9 @@ def save_safety_checklist(practice_id, items, expected_version=None):
                 "updated_at": firestore.SERVER_TIMESTAMP,
             },
         )
+        transaction.set(client.collection(PRACTICES).document(str(practice_id)), {
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
         return version
 
     return _run_transaction(client, operation)
