@@ -46,6 +46,17 @@ def question(event_id, practice_id=1, date="2026-11-20", **values):
 
 
 class StatisticsServiceTest(unittest.TestCase):
+    def test_internal_reference_variants_are_removed_without_damaging_content(self):
+        text = (
+            '전압은 12.5 V이고 식은 V=IR이야. 코드 print("ok")와 guide.pdf를 봐. '
+            '【turn1file0】 [turn2file12] turn3file4 '
+            'fileciteturn4file1L2-L4'
+        )
+        self.assertEqual(
+            '전압은 12.5 V이고 식은 V=IR이야. 코드 print("ok")와 guide.pdf를 봐.',
+            strip_internal_references(text),
+        )
+
     def test_classification_aggregation_and_notes(self):
         self.assertEqual("안전 관련", classify_question("이 도구는 안전한가요?"))
         self.assertEqual("문제 원인 및 해결", classify_question("왜 계속 흔들리나요?"))

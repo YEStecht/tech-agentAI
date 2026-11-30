@@ -498,7 +498,7 @@ if not st.session_state.messages:
     st.info("어려운 점을 글이나 사진으로 알려 주세요. AI가 현재 단계를 함께 파악해요.")
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+        st.markdown(strip_internal_references(message["content"]))
         if message.get("has_image"):
             st.caption("📷 사진 첨부됨 (원본은 저장하지 않음)")
         show_material_references(message.get("material_references", []))

@@ -253,6 +253,47 @@ class AgentServiceTest(unittest.TestCase):
         self.assertIn("신뢰할 수 없는 데이터", prompt)
         runner.assert_called_once()
 
+    def test_final_answer_is_sanitized_before_any_caller_uses_it(self):
+        with patch.object(
+            agent_service.Runner, "run_sync",
+            return_value=SimpleNamespace(final_output=agent_service.DiagnosisTurn(
+                answer="12 V를 확인해. 【turn1file0】 file-AbCdEf123"
+            )),
+        ):
+            turn = agent_service.ask_agent(object(), "전압은?", [], object())
+        self.assertEqual("12 V를 확인해.", turn.answer)
+        self.assertIn("모호하고 이전 대화나 사진에도 단서가 없을 때만", agent_service.INSTRUCTIONS)
+        self.assertIn("원리나 개념 질문은", agent_service.INSTRUCTIONS)
+        self.assertIn("도움 요청 대기 기능만 쓰라고 안내하지 않는다", agent_service.INSTRUCTIONS)
+        self.assertIn("결과를 훼손하거나 되돌리기 어려운 변경", agent_service.INSTRUCTIONS)
+        self.assertIn("핵심 진단 항목 하나만", agent_service.INSTRUCTIONS)
+        self.assertIn("여러 점검 항목ㆍ이후 해결 절차", agent_service.INSTRUCTIONS)
+        self.assertIn("기계적으로 적용하지 않는다", agent_service.INSTRUCTIONS)
+        self.assertIn("위험한 장소에서 벗어나", agent_service.INSTRUCTIONS)
+        self.assertIn("안전이 확보되기 전에는 원인 분석이나 추가 실험", agent_service.INSTRUCTIONS)
+
+    def test_practice_contexts_stay_dynamic_and_isolated(self):
+        practices = [
+            ([{"title": "가공", "steps": [{"title": "성형", "activity": "형태를 만든다."}]}],
+             [{"file_id": 1, "filename": "physical.pdf", "page_count": 2}]),
+            ([{"title": "구현", "steps": [{"title": "검증", "activity": "실행 결과를 확인한다."}]}],
+             [{"file_id": 2, "filename": "software.pdf", "page_count": 3}]),
+        ]
+        prompts = []
+        for stages, catalog in practices:
+            with patch.object(
+                agent_service.Runner, "run_sync",
+                return_value=SimpleNamespace(final_output=agent_service.DiagnosisTurn(answer="답")),
+            ) as runner:
+                agent_service.ask_agent(
+                    object(), "현재 작업을 도와줘", stages, object(), material_catalog=catalog
+                )
+            prompts.append(runner.call_args.args[1])
+        self.assertIn("physical.pdf", prompts[0])
+        self.assertNotIn("software.pdf", prompts[0])
+        self.assertIn("software.pdf", prompts[1])
+        self.assertNotIn("physical.pdf", prompts[1])
+
     def test_multimodal_input_and_session_image_removal(self):
         stages = [{"title": "만들기", "steps": [{"title": "조립", "activity": "조립한다."}]}]
         stored = []
@@ -282,11 +323,15 @@ class AgentServiceTest(unittest.TestCase):
         self.assertNotIn("data:image", persisted)
         self.assertNotIn("image-bytes", persisted)
         self.assertIn("원본은 저장하지 않음", persisted)
-        self.assertIn("사진 전체의 제작물 형태와 반복 구조", agent_service.INSTRUCTIONS)
+        self.assertIn("이미지 전체에서 실제로 확인되는 대상과 상태", agent_service.INSTRUCTIONS)
         self.assertIn("보이지 않는 재료·치수·접착 상태를 단정하지", agent_service.INSTRUCTIONS)
         self.assertIn("구조 안전성이나 접착 강도를 확정하지", agent_service.INSTRUCTIONS)
         self.assertIn("사진만 첨부", agent_service.INSTRUCTIONS)
-        self.assertIn("고정 테이프", agent_service.INSTRUCTIONS)
+        self.assertIn("현재 작업의 완료 조건", agent_service.INSTRUCTIONS)
+        self.assertIn("File Search 결과와 비교", agent_service.INSTRUCTIONS)
+        self.assertIn("반드시 오류라고 단정하지", agent_service.INSTRUCTIONS)
+        self.assertIn("실행 조건과 결과의 관계", agent_service.INSTRUCTIONS)
+        self.assertIn("이미지에 나타나지 않은 실행 상태나 결과는 추측하지", agent_service.INSTRUCTIONS)
 
     def test_stage_and_question_type_are_server_validated(self):
         stages = [{"title": "만들기", "steps": [{"title": "조립", "activity": "조립"}]}]
@@ -323,6 +368,16 @@ class AgentServiceTest(unittest.TestCase):
         self.assertIsNone(resolved["confirmed"])
         self.assertEqual(("트러스 조립", "구조 확인"),
                          (resolved["inferred"]["stage_title"], resolved["inferred"]["step_title"]))
+
+    def test_uncertain_stage_is_not_displayed_or_recorded(self):
+        stages = [{"title": "설계", "steps": [{"title": "모델링", "activity": "형상을 만든다."}]}]
+        turn = agent_service.DiagnosisTurn(
+            answer="개념 설명", stage_index=0, step_index=0, stage_uncertain=True,
+            question_type="원리 및 개념",
+        )
+        resolved = agent_service.resolve_stage(stages, turn)
+        self.assertIsNone(resolved["inferred"])
+        self.assertIsNone(resolved["confirmed"])
 
     def test_sqlite_session_does_not_store_image_data(self):
         async def store_and_read(path):

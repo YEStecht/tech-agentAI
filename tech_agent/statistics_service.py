@@ -20,7 +20,13 @@ _NAME = re.compile(
 )
 _STOPWORDS = {"안녕", "안녕하세요", "감사", "감사합니다", "그리고", "하지만", "그래서", "저는", "제가", "이것", "저것", "질문"}
 _INTERNAL_REFERENCE = re.compile(
-    r"(?:【\s*\d+\s*:\s*\d+\s*†[^】]*】|(?:file)?cite[^]*|\bfile[-_][A-Za-z0-9_-]{6,}\b)"
+    r"(?:"
+    r"【\s*\d+\s*:\s*\d+\s*†[^】]*】"
+    r"|(?:file)?cite[^]*"
+    r"|(?:【|\[)?\bturn\d+file\d+\b(?:†[^】\]]*)?(?:】|\])?"
+    r"|\bfile[-_][A-Za-z0-9_-]{6,}\b"
+    r")",
+    re.IGNORECASE,
 )
 
 

@@ -2,7 +2,7 @@
 
 import re
 
-from statistics_service import QUESTION_TYPES, redact_personal_data
+from statistics_service import QUESTION_TYPES, redact_personal_data, strip_internal_references
 
 
 REVIEW_STATUSES = {"unreviewed", "reviewed"}
@@ -160,7 +160,7 @@ def select_improvement_cases(
     for _, _, item in sorted(ranked, key=lambda value: (value[0], value[1]), reverse=True):
         case = {
             "student_question": str(item.get("student_question") or "")[:500],
-            "ai_answer": str(item.get("ai_answer") or "")[:500],
+            "ai_answer": strip_internal_references(item.get("ai_answer"))[:500],
             "teacher_guidance": safe_teacher_text(item.get("content"), required=True),
         }
         case_length = sum(len(value) for value in case.values())

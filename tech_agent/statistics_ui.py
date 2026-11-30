@@ -11,7 +11,10 @@ from secure_database import (
     get_question_answers, list_guidance_instructions, list_practices,
     save_guidance_instruction, save_question_review,
 )
-from statistics_service import KST, QUESTION_TYPES, aggregate_statistics, filter_question_answers, improvement_notes
+from statistics_service import (
+    KST, QUESTION_TYPES, aggregate_statistics, filter_question_answers, improvement_notes,
+    strip_internal_references,
+)
 from guidance_service import GuidanceConflictError, ReviewConflictError
 
 
@@ -140,7 +143,8 @@ def _question_answers(records, practice_id):
             st.caption(f"{item.get('question_type', '기타')}{photo}")
             st.markdown(f"**학생 질문:** {item.get('student_question', '')}")
             st.markdown("**실제 AI 답변:**")
-            if item.get("ai_response_success"): st.write(item.get("ai_answer") or "저장된 답변이 없습니다.")
+            if item.get("ai_response_success"):
+                st.write(strip_internal_references(item.get("ai_answer")) or "저장된 답변이 없습니다.")
             else: st.warning("AI 답변 제공에 실패한 질문입니다.")
             event_id = item["event_id"]
             comment = st.text_area(
@@ -216,7 +220,7 @@ def _improvement_case_management(practice_id):
         with st.expander(f"{active_label} · {item.get('student_question') or '원본 질문 없음'}"):
             st.markdown(f"**원본 학생 질문:** {item.get('student_question') or '저장된 질문이 없습니다.'}")
             st.markdown("**기존 AI 답변:**")
-            st.write(item.get("ai_answer") or "저장된 답변이 없습니다.")
+            st.write(strip_internal_references(item.get("ai_answer")) or "저장된 답변이 없습니다.")
             content = st.text_area(
                 "교사 답변 개선 지침", value=item.get("content", ""),
                 key=f"guidance_content_{item['id']}", max_chars=500,
